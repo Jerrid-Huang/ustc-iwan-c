@@ -558,7 +558,8 @@ if(BUILD_TESTING)
   add_executable(socks_handshake_harness tests/socks_handshake_harness.c)
   target_link_libraries(socks_handshake_harness PRIVATE iwan_core)
   # Fault-injected re-auth socket setup; uses only local descriptors.
-  add_executable(socks_reauth_harness tests/socks_reauth_harness.c)
+  add_executable(socks_reauth_harness tests/socks_reauth_harness.c
+                                      tests/socks_reauth_bridge_fault.c)
   target_link_libraries(socks_reauth_harness PRIVATE iwan_core)
   # Root-free data-plane test: the lwIP bridge uploads a pattern through the
   # upload path against an in-process fake TCP peer and verifies the

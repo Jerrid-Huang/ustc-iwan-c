@@ -1,7 +1,8 @@
 /* Rootless re-auth fault injection. Compile the production event-loop TU
- * with only its fd-setup call redirected; all socket ownership, cfg,
- * queue, DNS and session-transition code remains the real implementation.
- * No authenticating service, credentials or TUN device are involved. */
+ * with fd-setup fault injection and a sleep observer. All socket ownership,
+ * cfg, queue, DNS and session-transition code uses the real implementation.
+ * The companion bridge TU injects a failed netif_add. No authenticating
+ * service, credentials or TUN device are involved. */
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -18,14 +19,21 @@ static int inject_nonblock(int fd, bool enabled)
     return port_set_nonblock(fd, enabled);
 }
 
+static void observe_sleep(unsigned ms);
+
 #define port_set_nonblock inject_nonblock
+#define port_sleep_ms observe_sleep
 #include "../src/common/socks.c"
+#undef port_sleep_ms
 #undef port_set_nonblock
 
 struct inject_reauth {
     int fd;
     int result;
+    bool reassign;
 };
+
+void reauth_fail_next_stack(void);
 
 static int fake_reauth(void *opaque, SocksConfig *cfg, int *out_fd)
 {
@@ -35,6 +43,16 @@ static int fake_reauth(void *opaque, SocksConfig *cfg, int *out_fd)
     cfg->encryption = 1;
     memset(cfg->xor_key, 0x22, sizeof cfg->xor_key);
     snprintf(cfg->dns, sizeof cfg->dns, "127.0.0.2");
+    if (inj->reassign) {
+        cfg->inner_ip = 0xc6120102u;
+        cfg->gateway = 0xc6120101u;
+        cfg->mtu = 1360;
+        cfg->sid = 33;
+        cfg->token = 333;
+        cfg->encryption = 0;
+        memset(cfg->xor_key, 0x33, sizeof cfg->xor_key);
+        snprintf(cfg->dns, sizeof cfg->dns, "127.0.0.3");
+    }
     if (inj->result != 0)
         return inj->result;
     *out_fd = inj->fd;
@@ -61,6 +79,131 @@ static bool same_session(const SocksConfig *cfg, const SocksConfig *old)
            cfg->gateway == old->gateway && cfg->mtu == old->mtu &&
            memcmp(cfg->xor_key, old->xor_key, sizeof cfg->xor_key) == 0 &&
            memcmp(cfg->dns, old->dns, sizeof cfg->dns) == 0;
+}
+
+/* Drive the actual listener/event loop through a failed rebuild. Use the
+ * real retry clock and real bounded sleeps, not a mocked deadline. Stop
+ * once after recovery and once during the invalid-stack backoff. */
+struct loop_case {
+    SocksConfig *live;
+    SocksConfig initial;
+    int original;
+    int rejected;
+    int replacement;
+    unsigned attempts;
+    unsigned waits;
+    uint64_t due;
+    bool stop_during_wait;
+    bool bad_wait;
+};
+
+static struct loop_case *observing;
+
+static void observe_sleep(unsigned ms)
+{
+    struct loop_case *c = observing;
+    if (c && g_ns.netif == NULL) {
+        if (c->waits == 0)
+            c->due = c->live->reauth_at;
+        ++c->waits;
+        if (c->waits > 200) {
+            c->bad_wait = true;
+            on_sig(0);
+            return;
+        }
+        if (ms == 0 || ms > 100 || c->attempts != 1 ||
+            !valid_fd(c->original) || valid_fd(c->rejected) ||
+            !same_session(c->live, &c->initial) || c->due == 0)
+            c->bad_wait = true;
+        if (c->stop_during_wait) {
+            on_sig(0);
+            return;
+        }
+    }
+    port_sleep_ms(ms);
+}
+
+static int loop_reauth(void *opaque, SocksConfig *cfg, int *out_fd)
+{
+    struct loop_case *c = opaque;
+    ++c->attempts;
+    struct inject_reauth inj = { .reassign = true };
+    if (c->attempts == 1) {
+        reauth_fail_next_stack();
+        inj.fd = c->rejected;
+    } else {
+        CHECK(c->attempts == 2 && !c->stop_during_wait &&
+              c->waits > 0 && now_ms() >= c->due && g_ns.netif == NULL,
+              "event loop waits until its real retry deadline");
+        /* A retry may get the original carrier back. Do not mistake
+         * matching old config fields for a live stack. */
+        inj.reassign = false;
+        inj.fd = c->replacement;
+        on_sig(0);
+    }
+    return fake_reauth(&inj, cfg, out_fd);
+}
+
+static bool run_loop_case(bool stop_during_wait)
+{
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int peer = port_socket(AF_INET, SOCK_DGRAM, 0);
+    int fds[3] = {-1, -1, -1};
+    bool ready = false;
+    socklen_t len = sizeof addr;
+    if (peer < 0 ||
+        port_bind(peer, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        getsockname(PORT_FD_ARG(peer), (struct sockaddr *)&addr, &len) != 0)
+        goto cleanup;
+    for (unsigned i = 0; i < 3; i++) {
+        fds[i] = port_socket(AF_INET, SOCK_DGRAM, 0);
+        if (fds[i] < 0 ||
+            port_connect(fds[i], (struct sockaddr *)&addr, sizeof addr) != 0)
+            goto cleanup;
+    }
+    SocksConfig cfg = {0};
+    cfg.listen_addr.sin_family = AF_INET;
+    cfg.listen_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    cfg.listen_str = "127.0.0.1:0";
+    cfg.inner_ip = 0xc6120002u;
+    cfg.gateway = 0xc6120001u;
+    cfg.mtu = 1380;
+    cfg.sid = 11;
+    cfg.token = 111;
+    snprintf(cfg.dns, sizeof cfg.dns, "127.0.0.1");
+    cfg.reauth_at = now_ms();
+    cfg.reauth = loop_reauth;
+    struct loop_case c = {
+        .live = &cfg, .initial = cfg, .original = fds[0],
+        .rejected = fds[1], .replacement = fds[2],
+        .stop_during_wait = stop_during_wait
+    };
+    cfg.reauth_ud = &c;
+    observing = &c;
+    atomic_store(&g_user_stop, false);
+    int r = run_socks(fds[0], &cfg);
+    observing = NULL;
+    CHECK(r == 0 && c.waits > 0 && !c.bad_wait &&
+          !valid_fd(fds[0]) && !valid_fd(fds[1]) &&
+          g_sockfd == -1 && g_socks_cfg == NULL && g_flows == NULL,
+          "event loop retains old session only during backoff and releases ownership");
+    if (stop_during_wait) {
+        CHECK(c.attempts == 1 && g_ns.netif == NULL && valid_fd(fds[2]),
+              "event loop can stop safely before rebuild retry");
+    } else {
+        CHECK(c.attempts == 2 && g_ns.netif != NULL && cfg.reauth_at == 0 &&
+              cfg.inner_ip == 0xc6120002u && g_ns.ip == cfg.inner_ip &&
+              !valid_fd(fds[2]),
+              "event loop rebuilds even when retry returns the original carrier");
+    }
+    ready = true;
+cleanup:
+    for (unsigned i = 0; i < 3; i++)
+        if (fds[i] >= 0 && valid_fd(fds[i])) port_close(fds[i]);
+    if (peer >= 0) port_close(peer);
+    return ready;
 }
 
 int main(void)
@@ -148,9 +291,75 @@ int main(void)
     CHECK(cfg.reauth_at == 0 && cfg.last_rx >= before && cfg.ka_fail == 0 &&
           !cfg.session_lost && cfg.gso_ok == 0 && cfg.gso_mss == 0 &&
           ns_tx_peek(&g_ns) == NULL, "successful retry resets health, GSO and old queue");
+    /* A reassigned carrier needs an actual netstack rebuild. If netif_add
+     * fails after teardown, the next re-auth must retry that rebuild, even
+     * when the server repeats the newly assigned IP/MTU. */
+    struct sockaddr_in local = {0};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    Flow *flow = flow_alloc(&local);
+    if (flow == NULL) return 2;
+    flow->fd = port_socket(AF_INET, SOCK_STREAM, 0);
+    flow->reply_sent = true;
+    if (flow->fd < 0) return 2;
+    open_tcp_connection(flow, 0xc6120001u, 12345);
+    if (flow->ns_idx < 0) return 2;
+    Flow *resolving = flow_alloc(&local);
+    if (resolving == NULL) return 2;
+    resolving->fd = port_socket(AF_INET, SOCK_STREAM, 0);
+    resolving->state = ST_RESOLVING;
+    if (resolving->fd < 0) return 2;
+    old = cfg;
+    previous = oldfd;
+    failed_fd = port_socket(AF_INET, SOCK_DGRAM, 0);
+    if (failed_fd < 0) return 2;
+    inj.fd = failed_fd;
+    inj.reassign = true;
+    reauth_fail_next_stack();
+    before = now_ms();
+    nfd = socks_reauth_tunnel(&cfg);
+    socks_reauth_swap(&oldfd, nfd, &cfg);
+    CHECK(nfd < 0 && !valid_fd(failed_fd) && g_ns.netif == NULL,
+          "failed rebuild releases new socket and marks stack invalid");
+    CHECK(valid_fd(oldfd) && oldfd == previous && g_sockfd == oldfd &&
+          same_session(&cfg, &old), "failed rebuild preserves old session and socket");
+    CHECK(cfg.reauth_at >= before + SOCKS_KEEPALIVE_MS &&
+          cfg.last_rx == old.last_rx && cfg.ka_fail == old.ka_fail,
+          "failed rebuild schedules retry without marking healthy");
+
+    replacement = port_socket(AF_INET, SOCK_DGRAM, 0);
+    if (replacement < 0) return 2;
+    inj.fd = replacement;
+    before = now_ms();
+    nfd = socks_reauth_tunnel(&cfg);
+    socks_reauth_swap(&oldfd, nfd, &cfg);
+    CHECK(nfd == replacement && oldfd == replacement && g_sockfd == replacement &&
+          valid_fd(replacement) && !valid_fd(previous),
+          "retry after failed rebuild swaps exactly the owned fds");
+    pkt_hdr(PT_DATA, 0, 33, 333, new_header);
+    CHECK(g_ns.netif != NULL && g_ns.ip == 0xc6120102u && g_ns.mtu == 1360 &&
+          cfg.inner_ip == g_ns.ip && cfg.gateway == 0xc6120101u &&
+          cfg.mtu == (int)g_ns.mtu && cfg.sid == 33 && cfg.token == 333 &&
+          memcmp(g_ns.outer_hdr, new_header, 8) == 0 && g_ns.xor_key[0] == 0x33 &&
+          strcmp(cfg.dns, "127.0.0.3") == 0,
+          "retry rebuilds the new carrier and publishes its session");
+    CHECK(cfg.reauth_at == 0 && cfg.last_rx >= before &&
+          cfg.ka_fail == 0 && !cfg.session_lost,
+          "successful rebuild resets health and retry schedule");
+    TcpConn *conn = ns_conn(&g_ns, flow->ns_idx);
+    CHECK(flow->state == ST_CONNECTING && flow->reply_sent && conn != NULL &&
+          conn->pcb != NULL && conn->state == NS_SYN_SENT,
+          "active flow receives a new inner connection without a duplicate reply");
+    CHECK(resolving->state == ST_CLOSING && resolving->output.len > 0,
+          "retired DNS flow receives a SOCKS error");
+    if (g_ns.netif != NULL) ns_abort(&g_ns, flow->ns_idx);
+    flow_free(flow);
+    flow_free(resolving);
     if (valid_fd(oldfd)) port_close(oldfd);
     g_sockfd = -1;
     g_socks_cfg = NULL;
     g_flows = NULL;
+    if (!run_loop_case(false) || !run_loop_case(true))
+        return 2;
     return failures ? 1 : 0;
 }

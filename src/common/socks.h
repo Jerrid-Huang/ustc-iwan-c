@@ -23,12 +23,12 @@ typedef struct SocksConfig SocksConfig;
  * the new session, then closes the old socket). Returns -1 on failure:
  * run_socks keeps the old socket/session fields and retries later.
  *
- * The SOCKS listener, the accepted client flows and the userspace inner
- * TCP state (lwIP) are NOT touched by the re-auth: the tunnel is only
- * the carrier, and the USTC server keeps the inner IP across re-OPENs,
- * so established inner connections resume seamlessly. Only the tx queue
- * is flushed (queued frames carry the old sid/token; lwIP's RTO
- * retransmits them with the new outer header). */
+ * With unchanged inner IP/gateway/MTU and a live netstack, re-auth keeps
+ * the SOCKS listener and inner TCP state: only the tx queue is flushed
+ * (queued frames carry the old sid/token; lwIP's RTO retransmits them
+ * with the new outer header). If the carrier changes, rebuild the
+ * stack and re-establish flows; a failed rebuild pauses data-plane work
+ * until the scheduled retry restores the stack. */
 typedef int (*socks_reauth_fn)(void *ud, SocksConfig *cfg, int *out_fd);
 
 typedef struct SocksConfig {

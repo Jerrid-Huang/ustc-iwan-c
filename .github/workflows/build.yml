@@ -257,7 +257,8 @@ jobs:
           IWAN_TEST_CONNS=4 ./bin/lwip_fairness_harness
           IWAN_TEST_CONNS=16 ./bin/lwip_fairness_harness
 
-      - name: Re-auth socket preparation and retry (ASan+UBSan)
+      - name: Re-auth socket preparation and stack retry (ASan+UBSan)
+        timeout-minutes: 2
         run: ./bin/socks_reauth_harness
 
   # Fully static musl binaries for every common Linux architecture:
@@ -653,7 +654,8 @@ jobs:
         env:
           IWAN_TEST_CONNS: '16'
         run: .\lwip_fairness_harness.exe
-      - name: Re-auth socket preparation and retry
+      - name: Re-auth socket preparation and stack retry
+        timeout-minutes: 2
         run: .\socks_reauth_harness.exe
 
   # Windows ARM64: OpenSSL has no mingw-aarch64 Configure target, so the
