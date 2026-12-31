@@ -214,6 +214,9 @@ jobs:
           IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1 ./bin/lwip_data_harness --socket
           ./bin/lwip_data_harness --lifetime
           IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --lifetime
+          ./bin/lwip_data_harness --connect-reply
+          IWAN_TEST_IPV6=1 IWAN_TEST_BANNER=1 ./bin/lwip_data_harness --connect-reply
+          IWAN_TEST_HTTP=1 IWAN_TEST_BANNER=1 ./bin/lwip_data_harness --connect-reply
           ./bin/lwip_data_harness
           IWAN_TEST_REORDER=1 ./bin/lwip_data_harness
           IWAN_TEST_DROP_ONCE=1 ./bin/lwip_data_harness
@@ -630,6 +633,18 @@ jobs:
         env:
           IWAN_TEST_IPV6: '1'
         run: .\lwip_data_harness.exe --lifetime
+      - name: SOCKS CONNECT reply
+        run: .\lwip_data_harness.exe --connect-reply
+      - name: IPv6 CONNECT and early banner
+        env:
+          IWAN_TEST_IPV6: '1'
+          IWAN_TEST_BANNER: '1'
+        run: .\lwip_data_harness.exe --connect-reply
+      - name: HTTP CONNECT and early banner
+        env:
+          IWAN_TEST_HTTP: '1'
+          IWAN_TEST_BANNER: '1'
+        run: .\lwip_data_harness.exe --connect-reply
       - name: Concurrent flows
         env:
           IWAN_TEST_CONNS: '16'
