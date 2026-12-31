@@ -45,6 +45,12 @@ int authenticate_ex(const char *user, const char *password,
                     const char *ct_pass, uint16_t mtu,
                     const char *server, uint16_t port, int style,
                     AuthResult *res);
+/* Same checked OPEN/ACK path with the selected OIDC line's salt.
+ * Missing/empty is the legacy protocol; no retry with another value. */
+int authenticate_ex_salted(const char *user, const char *password,
+                           const char *ct_pass, const char *salt, uint16_t mtu,
+                           const char *server, uint16_t port, int style,
+                           AuthResult *res);
 
 /* Fill the session-derived SocksConfig fields shared by every
  * construction site (iwan-client socks mode + its re-auth callback,

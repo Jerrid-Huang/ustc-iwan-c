@@ -28,6 +28,8 @@ int udp_connect(const char *host, uint16_t port, int timeout_ms);
  * 32 hex digits after an optional 0x prefix). */
 int get_ct(const char *user, const char *pass, const char *ct_pass_hex,
            uint8_t out[16]);
+int get_ct_salted(const char *user, const char *pass, const char *ct_pass_hex,
+                  const char *salt, uint8_t out[16]);
 
 /* full OPEN/ACK handshake with retries. Returns fd (>=0) and fills r, or -1. */
 enum do_auth_style {

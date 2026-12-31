@@ -83,13 +83,13 @@ bool validate_token_len(const char *val, char *err, size_t errsz)
  * (authenticate) and src/oidc/oidc_connect.c (connect loop + SOCKS
  * re-auth callback). The callers keep their own error messages and
  * password cleanup; see the header for the stage-code contract. */
-int authenticate_ex(const char *user, const char *password,
-                    const char *ct_pass, uint16_t mtu,
-                    const char *server, uint16_t port, int style,
-                    AuthResult *res)
+int authenticate_ex_salted(const char *user, const char *password,
+                           const char *ct_pass, const char *salt, uint16_t mtu,
+                           const char *server, uint16_t port, int style,
+                           AuthResult *res)
 {
     uint8_t ct[16];
-    if (get_ct(user, password, ct_pass, ct) != 0)
+    if (get_ct_salted(user, password, ct_pass, salt, ct) != 0)
         return -1;   /* malformed --ct-pass hex */
     uint32_t nonce = rand_u32();
     buf_t open;
@@ -103,6 +103,15 @@ int authenticate_ex(const char *user, const char *password,
     if (fd < 0)
         return -3;   /* handshake failed */
     return fd;
+}
+
+int authenticate_ex(const char *user, const char *password,
+                    const char *ct_pass, uint16_t mtu,
+                    const char *server, uint16_t port, int style,
+                    AuthResult *res)
+{
+    return authenticate_ex_salted(user, password, ct_pass, NULL, mtu,
+                                  server, port, style, res);
 }
 
 /* Session-derived SocksConfig fill shared by the four construction sites

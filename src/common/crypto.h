@@ -33,6 +33,9 @@ void hmac_sha256(const uint8_t *key, size_t klen,
    (including the OOM path), so a caller that skips the return-code check
    can never leak uninitialized stack bytes (M-2). */
 int encrypt_password(const char *plain, const char *username, uint8_t out[16]);
+/* OIDC line metadata; NULL or empty salt is identical to the legacy API. */
+int encrypt_password_salted(const char *plain, const char *username,
+                            const char *salt, uint8_t out[16]);
 /* md5(username + password) */
 void session_key(const char *username, const char *password, uint8_t out[16]);
 

@@ -372,8 +372,8 @@ int udp_connect(const char *host, uint16_t port, int timeout_ms)
     return fd;
 }
 
-int get_ct(const char *user, const char *pass, const char *ct_pass_hex,
-           uint8_t out[16])
+int get_ct_salted(const char *user, const char *pass, const char *ct_pass_hex,
+                  const char *salt, uint8_t out[16])
 {
     if (ct_pass_hex && ct_pass_hex[0]) {
         const char *h = ct_pass_hex;
@@ -391,10 +391,17 @@ int get_ct(const char *user, const char *pass, const char *ct_pass_hex,
      * (previously possibly-uninitialized) bytes in out. encrypt_password
      * zeroes out on failure, but ignoring the code would still push an
      * all-zero ct onto the wire as if it were valid. */
-    if (encrypt_password(pass, user, out) != 0)
+    if (encrypt_password_salted(pass, user, salt, out) != 0)
         return -1;
     return 0;
 }
+
+int get_ct(const char *user, const char *pass, const char *ct_pass_hex,
+           uint8_t out[16])
+{
+    return get_ct_salted(user, pass, ct_pass_hex, NULL, out);
+}
+
 
 /* OPEN retry policy: the reference server answers within ~1s, so the 3s
  * recv timeout covers one round trip plus jitter; up to 4 sends spaced

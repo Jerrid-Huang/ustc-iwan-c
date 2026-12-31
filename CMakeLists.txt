@@ -565,6 +565,16 @@ if(BUILD_TESTING)
   target_link_libraries(socks_reauth_send_harness PRIVATE iwan_core)
   add_executable(port_batch_harness tests/port_batch_harness.c)
   target_link_libraries(port_batch_harness PRIVATE iwan_core)
+  add_executable(oidc_metadata_harness tests/oidc_metadata_harness.c)
+  target_link_libraries(oidc_metadata_harness PRIVATE iwan_oidc iwan_core)
+  if(APPLE)
+    target_link_options(oidc_metadata_harness PRIVATE
+      "SHELL:-framework Security" "SHELL:-framework CoreFoundation")
+  endif()
+  add_custom_target(check-oidc-metadata
+    COMMAND "$<TARGET_FILE:oidc_metadata_harness>"
+    DEPENDS oidc_metadata_harness
+    USES_TERMINAL VERBATIM)
   if(NOT WIN32)
     add_executable(https_ca_harness tests/https_ca_harness.c)
     target_link_libraries(https_ca_harness PRIVATE iwan_core)
@@ -683,7 +693,7 @@ if(IWAN_STRICT)
   endif()
   foreach(_tgt iwan_core iwan_oidc iwan-client iwan-client-oidc iwan-server
                socks_handshake_harness socks_reauth_harness socks_reauth_send_harness lwip_data_harness lwip_fairness_harness
-               relay_socks_harness port_batch_harness https_ca_harness)
+               relay_socks_harness port_batch_harness https_ca_harness oidc_metadata_harness)
     if(TARGET ${_tgt})
       target_compile_options(${_tgt} PRIVATE ${_iwan_strict_flags})
     endif()

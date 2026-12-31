@@ -23,6 +23,7 @@
 #include "gcm.h"     /* decrypt_password: the server-sent blob */
 #include "json.h"
 #include "oidc.h"
+#include "protocol.h"
 #include "oidc_pwsecret.h"
 #include "util.h"
 
@@ -52,6 +53,36 @@ static long server_port(Json *s)
     }
     /* 0 == "omit"; the connect path then applies its own default */
     return (v >= 1 && v <= 65535) ? v : 0;
+}
+
+int oidc_server_salt(const Json *srv, const char **out)
+{
+    Json *j = json_get((Json *)srv, "salt");
+    *out = NULL;
+    if (!j || json_type(j) == JSON_NULL)
+        return 0;
+    if (json_type(j) != JSON_STR)
+        return -1;
+    *out = json_str(j);    /* preserve the selected string, including empty */
+    return 1;
+}
+
+int oidc_server_mtu(const Json *srv, uint16_t *out)
+{
+    Json *j = json_get((Json *)srv, "mtu");
+    *out = 0;
+    if (!j || json_type(j) == JSON_NULL)
+        return 0;
+    if (json_type(j) != JSON_NUM)
+        return -1;
+    double v = json_num(j);
+    if (v == 0.0)
+        return 0;         /* unspecified */
+    if (!(v >= IWAN_MTU_MIN && v <= IWAN_MTU_MAX) ||
+        v != (double)(uint16_t)v)
+        return -1;
+    *out = (uint16_t)v;
+    return 1;
 }
 
 static bool mkdir_p(const char *path)
@@ -506,6 +537,26 @@ void oidc_fetch_config(Config *cf)
             char pbuf[64];
             snprintf(pbuf, sizeof pbuf, "      \"port\": %ld,\n", port);
             buf_put_str(&b, pbuf);
+        }
+        const char *salt;
+        int salt_status = oidc_server_salt(s, &salt);
+        if (salt_status < 0)
+            oidc_die("invalid salt metadata for server-list entry %llu",
+                     (unsigned long long)(i + 1));
+        if (salt_status > 0) {
+            buf_put_str(&b, "      \"salt\": \"");
+            oidc_esc_put(&b, salt);
+            buf_put_str(&b, "\",\n");
+        }
+        uint16_t mtu;
+        int mtu_status = oidc_server_mtu(s, &mtu);
+        if (mtu_status > 0) {
+            char mbuf[64];
+            snprintf(mbuf, sizeof mbuf, "      \"mtu\": %u,\n", (unsigned)mtu);
+            buf_put_str(&b, mbuf);
+        } else if (mtu_status < 0) {
+            log_err("ignoring invalid line MTU for server-list entry %llu",
+                    (unsigned long long)(i + 1));
         }
         buf_put_str(&b, "      \"username\": \"");
         oidc_esc_put(&b, json_get_str(s, "userName"));

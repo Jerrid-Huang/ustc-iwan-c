@@ -145,17 +145,21 @@ void hmac_sha256(const uint8_t *key, size_t klen,
     }
 }
 
-/* AES-128-ECB(md5("mw"+username))[zero-padded password].
+/* The existing OPEN credential encryption, extended with the selected
+   line metadata (yyy1mu/ustc-iwan, 7c67ff1, core/crypto.rs).
+   NULL/empty salt preserves the original wire behavior.
    Returns 0 on success, -1 on failure. Contract: on EVERY failure path
    (OOM before keymat, ctx==NULL, any EVP error) out is zeroed first, so
    a caller that neglects to check the return value never ships
    uninitialized stack bytes (e.g. the server OPEN ct field). Successful
    encryption overwrites all 16 bytes, so the initial zeroing is
    semantically inert on the success path. */
-int encrypt_password(const char *plain, const char *username, uint8_t out[16])
+int encrypt_password_salted(const char *plain, const char *username,
+                            const char *salt, uint8_t out[16])
 {
     size_t ulen = strlen(username);
-    uint8_t *keymat = malloc(2 + ulen);
+    size_t slen = salt ? strlen(salt) : 0;
+    uint8_t *keymat;
     uint8_t key[16];
     uint8_t pt[16];
     EVP_CIPHER_CTX *ctx = NULL;
@@ -168,14 +172,20 @@ int encrypt_password(const char *plain, const char *username, uint8_t out[16])
      * bytes to any caller that skips the return-code check */
     memset(out, 0, 16);
 
+    if (ulen > SIZE_MAX - 2 || slen > SIZE_MAX - 2 - ulen)
+        return -1;
+    size_t keymat_len = 2 + ulen + slen;
+    keymat = malloc(keymat_len);
     if (!keymat)
         return -1;
     memcpy(keymat, IWAN_MW, 2);
     memcpy(keymat + 2, username, ulen);
-    md5(keymat, 2 + ulen, key);
+    if (slen)
+        memcpy(keymat + 2 + ulen, salt, slen);
+    md5(keymat, keymat_len, key);
     /* scrub the derivation input: OPENSSL_cleanse is the one scrubber
      * the compiler cannot optimize away */
-    OPENSSL_cleanse(keymat, 2 + ulen);
+    OPENSSL_cleanse(keymat, keymat_len);
     free(keymat);
 
     /* Passwords longer than the 16-byte block are silently truncated to
@@ -208,6 +218,11 @@ done:
     if (ok != 0)
         memset(out, 0, 16); /* deterministic output on failure */
     return ok;
+}
+
+int encrypt_password(const char *plain, const char *username, uint8_t out[16])
+{
+    return encrypt_password_salted(plain, username, NULL, out);
 }
 
 void session_key(const char *username, const char *password, uint8_t out[16])
