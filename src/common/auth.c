@@ -82,6 +82,9 @@ struct ack_ctx {
     uint32_t    echo;
     uint8_t     got;      /* R23-F1: bitmask of mandatory TLVs seen
                             * (1=T_IP 2=T_GATEWAY 4=T_DNS 8=T_MTU) */
+    const char *stage_user; /* non-NULL only for the first OIDC response */
+    unsigned    count;
+    bool        user_echo, av_seen;
 };
 
 static bool ack_tlv(uint8_t typ, const uint8_t *val, uint8_t vlen, void *ud)
@@ -89,7 +92,13 @@ static bool ack_tlv(uint8_t typ, const uint8_t *val, uint8_t vlen, void *ud)
     struct ack_ctx *c = ud;
     AuthResult *r = c->r;
 
+    ++c->count;
     switch (typ) {
+    case T_USERNAME:
+        if (c->stage_user && vlen == strlen(c->stage_user) &&
+            memcmp(val, c->stage_user, vlen) == 0)
+            c->user_echo = true;
+        break;
     case T_IP:
         if (vlen < 4) {
             c->err = 3;
@@ -148,6 +157,7 @@ static bool ack_tlv(uint8_t typ, const uint8_t *val, uint8_t vlen, void *ud)
             c->err = 2;
             return false;
         }
+        c->av_seen = true;
         break;
     default:
         break;
@@ -191,15 +201,19 @@ static void ack_error(const uint8_t *buf, size_t len, const char *reason,
             types[0] ? types : "none", remain ? "; incomplete TLV envelope" : "");
 }
 
-static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
-               AuthResult *r, char *errmsg, size_t errmsg_sz)
+enum ack_status { ACK_INVALID, ACK_COMPLETE, ACK_CONFIG_REQUIRED };
+
+static enum ack_status parse_ack(const uint8_t *buf, size_t len,
+                                 uint32_t expect_nonce, AuthResult *r,
+                                 char *errmsg, size_t errmsg_sz,
+                                 const char *stage_user)
 {
     uint8_t t;
     struct ack_ctx ctx;
 
     if (len < IWAN_CTRL_LEN) {
         set_err(errmsg, errmsg_sz, "too short");
-        return false;
+        return ACK_INVALID;
     }
     t = buf[0];
     /* sid/tok are only filled after the signature check below: an
@@ -214,7 +228,7 @@ static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
          * already rejected above. */
         if (!verify_sig(buf, len)) {
             set_err(errmsg, errmsg_sz, "bad sig");
-            return false;
+            return ACK_INVALID;
         }
         /* the reason rides in a T_ERR_MSG TLV; render only its value.
          * (Rendering the raw TLV bytes used to mangle the type/length
@@ -248,24 +262,24 @@ static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
             set_err(errmsg, errmsg_sz, "OPEN_REJECT: %s", reason);
         else
             set_err(errmsg, errmsg_sz, "OPEN_REJECT");
-        return false;
+        return ACK_INVALID;
     }
     if (t != PT_OPEN_ACK) {
         set_err(errmsg, errmsg_sz, "unexpected type 0x%02x len=%lluB",
                 (unsigned)t, (unsigned long long)len);
-        return false;
+        return ACK_INVALID;
     }
-    /* ACK is exactly 49-55 bytes on the wire (PROTOCOL.md): header 8 +
-     * sig 16 + TLVs 25-31. Anything larger is malformed rather than an
-     * extension, so cap it before trusting the TLVs. */
+    /* Retain the documented normal ACK size cap (header 8, signature
+     * 16, at most 31 TLV bytes), including for an OIDC stage response.
+     * Anything larger is malformed rather than an extension. */
     if (len > IWAN_CTRL_LEN + 31) {
         set_err(errmsg, errmsg_sz, "oversized ACK (len=%lluB)",
                 (unsigned long long)len);
-        return false;
+        return ACK_INVALID;
     }
     if (!verify_sig(buf, len)) {
         set_err(errmsg, errmsg_sz, "bad sig");
-        return false;
+        return ACK_INVALID;
     }
     r->sid = (uint16_t)((buf[2] << 8) | buf[3]);
     r->tok = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
@@ -277,7 +291,7 @@ static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
      * tokens; refuse it before parse_ack can report success. */
     if (r->tok == 0) {
         set_err(errmsg, errmsg_sz, "degenerate zero token");
-        return false;
+        return ACK_INVALID;
     }
 
     memset(r->tun, 0, sizeof r->tun);
@@ -289,10 +303,11 @@ static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
     memset(&ctx, 0, sizeof ctx);
     ctx.r = r;
     ctx.expect = expect_nonce;
+    ctx.stage_user = stage_user;
     if (parse_tlvs(buf + IWAN_CTRL_LEN, len - IWAN_CTRL_LEN, ack_tlv,
                    &ctx) != 0) {
         ack_error(buf, len, "malformed TLVs", errmsg, errmsg_sz);
-        return false;
+        return ACK_INVALID;
     }
     /* parse_tlvs returns success when the callback requests a stop. Report
      * that error before looking at got, which may then be incomplete.
@@ -302,8 +317,17 @@ static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
         const char *reason = ctx.err == 1 ? "AV wrong len" :
                              ctx.err == 2 ? "AV mismatch" : "short TLV";
         ack_error(buf, len, reason, errmsg, errmsg_sz);
-        return false;
+        return ACK_INVALID;
     }
+    /* Some OIDC lines reply to the AV-bearing request with exactly two
+     * TLVs: the matching username and matching AV, and no configuration.
+     * This is a protocol stage, never authenticated tunnel success. It
+     * is eligible only after all the checks above (including the ACK
+     * header signature, nonzero token and complete TLV envelope). */
+    if (stage_user && stage_user[0] != '\0' && ctx.got == 0 &&
+        ctx.count == 2 && ctx.user_echo && ctx.av_seen)
+        return ACK_CONFIG_REQUIRED;
+
     /* R23-F1: the reference server always sends these four; accepting a
      * bare/partial ACK as success would let a forged (header-sig-only)
      * frame report a bogus "auth OK" with no tun/gw/dns/mtu at all. */
@@ -313,9 +337,9 @@ static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
                  (ctx.got & 1u) ? "" : " ip", (ctx.got & 2u) ? "" : " gw",
                  (ctx.got & 4u) ? "" : " dns", (ctx.got & 8u) ? "" : " mtu");
         ack_error(buf, len, missing, errmsg, errmsg_sz);
-        return false;
+        return ACK_INVALID;
     }
-    return true;
+    return ACK_COMPLETE;
 }
 
 int udp_connect(const char *host, uint16_t port, int timeout_ms)
@@ -492,20 +516,61 @@ static int auth_send_open(int fd, const uint8_t *pkt, size_t len) {
     return 0;
 }
 
-int do_auth(const char *server, uint16_t port, const uint8_t *open_pkt, size_t open_len,
-            uint32_t nonce, int style, AuthResult *r)
+/* The existing OPEN builder puts AV last. The reference OIDC client
+ * (yyy1mu/ustc-iwan v26.11.1) requests actual tunnel configuration on the
+ * same socket after the distinct username/AV echo. The second OPEN is
+ * byte-identical except for that final AV TLV. Check the suffix before
+ * enabling this stage, so unrelated callers/packets cannot use it. */
+static bool has_open_av(const uint8_t *pkt, size_t len, uint32_t nonce)
 {
-    int fd = udp_connect(server, port, AUTH_TIMEOUT_MS);
-    uint8_t buf[4096];
+    if (len < IWAN_CTRL_LEN + 6 || pkt[0] != PT_OPEN)
+        return false;
+    const uint8_t *av = pkt + len - 6;
+    return av[0] == T_AUTH_VERIFY && av[1] == 6 &&
+           av[2] == (uint8_t)(nonce >> 24) &&
+           av[3] == (uint8_t)(nonce >> 16) &&
+           av[4] == (uint8_t)(nonce >> 8) &&
+           av[5] == (uint8_t)nonce;
+}
 
-    if (fd < 0)
-        return -1;
+/* One configuration request after a validated echo; never retry this
+ * stage on timeout, reject, malformed data or another echo. The final
+ * response must pass the same complete ACK parser as the classic path. */
+static bool request_oidc_config(int fd, const uint8_t *open_pkt,
+                                size_t open_len, uint32_t nonce,
+                                AuthResult *r)
+{
+    uint8_t buf[4096];
+    char errmsg[256];
+    AuthResult candidate = {0};
+    if (auth_send_open(fd, open_pkt, open_len - 6) != 0)
+        return false;
+    ssize_t n = port_recv(fd, buf, sizeof buf, 0);
+    if (n < 0) {
+        err_printf("  OIDC configuration timeout: %s (os error %d)\n",
+                   strerror(errno), errno);
+        return false;
+    }
+    if (parse_ack(buf, (size_t)n, nonce, &candidate, errmsg, sizeof errmsg,
+                  NULL) != ACK_COMPLETE) {
+        err_printf("  OIDC configuration err: %s\n", errmsg);
+        return false;
+    }
+    *r = candidate;
+    return true;
+}
+
+static int auth_exchange(int fd, const uint8_t *open_pkt, size_t open_len,
+                         uint32_t nonce, int style, AuthResult *r,
+                         const char *stage_user)
+{
+    uint8_t buf[4096];
+    if (stage_user && !has_open_av(open_pkt, open_len, nonce))
+        stage_user = NULL;
 
     for (int i = 0; i < AUTH_SEND_MAX; i++) {
-        if (auth_send_open(fd, open_pkt, open_len) != 0) {
-            port_close(fd);
+        if (auth_send_open(fd, open_pkt, open_len) != 0)
             return -1;
-        }
         if (style == DO_AUTH_AUTH)
             err_printf("[%d] -> OPEN (%lluB) nonce=%08x\n", i,
                        (unsigned long long)open_len, nonce);
@@ -515,8 +580,19 @@ int do_auth(const char *server, uint16_t port, const uint8_t *open_pkt, size_t o
         ssize_t n = port_recv(fd, buf, sizeof buf, 0);
         if (n >= 0) {
             char errmsg[256];
-            if (parse_ack(buf, (size_t)n, nonce, r, errmsg, sizeof errmsg))
+            AuthResult candidate = {0};
+            enum ack_status status = parse_ack(buf, (size_t)n, nonce,
+                                                &candidate, errmsg,
+                                                sizeof errmsg, stage_user);
+            if (status == ACK_COMPLETE) {
+                *r = candidate;
                 return fd;
+            }
+            if (status == ACK_CONFIG_REQUIRED) {
+                err_printf("  OIDC verification echo received; requesting tunnel configuration\n");
+                return request_oidc_config(fd, open_pkt, open_len, nonce, r)
+                    ? fd : -1;
+            }
             if (style == DO_AUTH_AUTH)
                 err_printf("  err: %s\n", errmsg);
             else if (style == DO_AUTH_PUMP)
@@ -534,7 +610,32 @@ int do_auth(const char *server, uint16_t port, const uint8_t *open_pkt, size_t o
         if (i < AUTH_SEND_MAX - 1)
             port_sleep_us(AUTH_RETRY_DELAY_US);
     }
-
-    port_close(fd);
     return -1;
+}
+
+static int connect_auth(const char *server, uint16_t port,
+                        const uint8_t *open_pkt, size_t open_len,
+                        uint32_t nonce, int style, AuthResult *r,
+                        const char *stage_user)
+{
+    int fd = udp_connect(server, port, AUTH_TIMEOUT_MS);
+    if (fd < 0)
+        return -1;
+    if (auth_exchange(fd, open_pkt, open_len, nonce, style, r, stage_user) < 0) {
+        port_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int do_auth(const char *server, uint16_t port, const uint8_t *open_pkt, size_t open_len,
+            uint32_t nonce, int style, AuthResult *r)
+{
+    return connect_auth(server, port, open_pkt, open_len, nonce, style, r, NULL);
+}
+
+int do_auth_oidc(const char *server, uint16_t port, const uint8_t *open_pkt,
+                 size_t open_len, uint32_t nonce, const char *user, AuthResult *r)
+{
+    return connect_auth(server, port, open_pkt, open_len, nonce, DO_AUTH_OIDC, r, user);
 }
