@@ -260,6 +260,9 @@ jobs:
       - name: Re-auth socket preparation and stack retry (ASan+UBSan)
         timeout-minutes: 2
         run: ./bin/socks_reauth_harness
+      - name: Re-auth send-error backoff (ASan+UBSan)
+        timeout-minutes: 2
+        run: ./bin/socks_reauth_send_harness
 
   # Fully static musl binaries for every common Linux architecture:
   # zero glibc dependency, run on any Linux of that arch. The BPF
@@ -598,6 +601,7 @@ jobs:
             bin/lwip_data_harness.exe
             bin/lwip_fairness_harness.exe
             bin/socks_reauth_harness.exe
+            bin/socks_reauth_send_harness.exe
           retention-days: 3
           if-no-files-found: error
 
@@ -657,6 +661,9 @@ jobs:
       - name: Re-auth socket preparation and stack retry
         timeout-minutes: 2
         run: .\socks_reauth_harness.exe
+      - name: Re-auth send-error backoff
+        timeout-minutes: 2
+        run: .\socks_reauth_send_harness.exe
 
   # Windows ARM64: OpenSSL has no mingw-aarch64 Configure target, so the
   # toolchain is llvm-mingw (clang) and the OpenSSL sysroot is the

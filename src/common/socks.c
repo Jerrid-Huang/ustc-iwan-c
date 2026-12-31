@@ -886,7 +886,15 @@ per_msg:
                         strerror(errno));
                 return (int)sent;
             }
-            log_err("SOCKS sendmmsg: %s", strerror(errno));
+            /* A persistent broken carrier must not log at event-loop
+             * frequency while re-authentication is backing off. */
+            static uint64_t last_hard_diag;
+            uint64_t now = now_ms();
+            if (cfg->reauth_at == 0 || last_hard_diag == 0 ||
+                now - last_hard_diag >= 1000) {
+                last_hard_diag = now;
+                log_err("SOCKS sendmmsg: %s", strerror(errno));
+            }
             /* the tunnel socket itself is broken (not a transient
              * buffer condition): mark the session lost so the main
              * loop re-auths in place (or the legacy caller reconnects)
@@ -1507,6 +1515,20 @@ static void socks_reauth_swap(int *sockfd, int nfd, SocksConfig *cfg)
     g_sockfd = nfd;
 }
 
+/* An unusable stack or persistent hard socket error can otherwise
+ * wake the event loop continuously during a failed re-auth's backoff.
+ * Bound the pause for stop responsiveness and respect the actual retry
+ * deadline. A live carrier gets its next normal I/O round after this
+ * short pause, so it can recover even before a re-auth succeeds. */
+static void socks_reauth_backoff_wait(const SocksConfig *cfg)
+{
+    uint64_t now = now_ms();
+    if (!g_stop && !g_user_stop && cfg->reauth_at > now) {
+        uint64_t remain = cfg->reauth_at - now;
+        port_sleep_ms((unsigned)(remain < 100 ? remain : 100));
+    }
+}
+
 int run_socks(int sockfd, SocksConfig *cfg) {
     int listener;
 
@@ -1752,25 +1774,32 @@ int run_socks(int sockfd, SocksConfig *cfg) {
          * briefly instead of polling a potentially readable old fd;
          * the stop flag and retry deadline are checked each round. */
         if (g_ns.netif == NULL) {
-            port_sleep_ms(100);
+            socks_reauth_backoff_wait(cfg);
             continue;
         }
         /* flush leftover tx items first: their segment pointers stay
          * valid only until receive_vpn's handle_rx drop/compact moves
          * the retransmit table */
-        sock_drain_tx(sockfd, cfg);
+        /* A hard send error from last round is already pending: don't
+         * send the same queued frames again before handling it. */
+        if (!cfg->session_lost)
+            sock_drain_tx(sockfd, cfg);
         if (cfg->session_lost) {
-            /* a hard send error killed the tunnel socket: re-auth in
-             * place (callback) or legacy exit for the caller loop.
-             * session_lost is cleared inside socks_reauth_tunnel on
-             * success; on failure it stays cleared so the retry runs
-             * on the reauth_at schedule instead of every loop round. */
-            int nfd = socks_reauth_tunnel(cfg);
-            socks_reauth_swap(&sockfd, nfd, cfg);
-            if (nfd < 0 && !cfg->reauth) {
-                break;
-            } else if (nfd < 0) {
+            /* Share the re-auth deadline with all other loss triggers:
+             * a persistent send error used to invoke a failed callback
+             * on every round despite its scheduled 10-second backoff. */
+            if (!cfg->reauth)
+                break;   /* legacy caller reconnects */
+            int nfd = -1;
+            if (cfg->reauth_at == 0 || now_ms() >= cfg->reauth_at) {
+                nfd = socks_reauth_tunnel(cfg);
+                socks_reauth_swap(&sockfd, nfd, cfg);
+            }
+            if (nfd < 0) {
                 cfg->session_lost = false;
+                socks_reauth_backoff_wait(cfg);
+                if (g_stop || g_user_stop)
+                    break;
             }
         }
         if (g_ns.netif == NULL)
@@ -1875,6 +1904,11 @@ int run_socks(int sockfd, SocksConfig *cfg) {
             d = kad;
         if (ctd < d)
             d = ctd;
+        if (cfg->reauth_at != 0) {
+            int64_t retryd = (int64_t)cfg->reauth_at - (int64_t)now_ms();
+            if (retryd < d)
+                d = retryd;
+        }
         if (d < 1)
             d = 1;      /* never busy-poll: an expired RTO would otherwise
                          * make ns_tick return 0 and burn a core */
