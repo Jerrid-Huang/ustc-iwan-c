@@ -51,7 +51,7 @@ tun2socks 场景生产验证过。
 - **上行（本地 fd → 隧道）**：事件循环按 `ns_send_room` 提供的空间，一次
   `recv` 最多读 65,700 字节到共享缓冲区。已有的握手后数据和上次未提交的
   尾巴先送。`ns_send` 以 MSS 大小逐段调用 `tcp_write(TCP_WRITE_FLAG_COPY)`，
-  每批只请求一次 `tcp_output`。字节窗口有空间不等于 lwIP 一定能分配到段；
+  每个成功提交的 MSS 请求一次 `tcp_output`，保留上游输出节奏。字节窗口有空间不等于 lwIP 一定能分配到段；
   只消费实际接受的前缀，尾部留在对应连接上，重试完成前不再读它的本地套接字。
 - **下行（隧道 → 本地 fd）**：`lwip_output_cb`（`netif->output`）把 lwIP 交出的
   完整内层 IP pbuf 套上 `[8B outer][XOR inner]`，拷进 tx 队列；`ns_rx_packet`
