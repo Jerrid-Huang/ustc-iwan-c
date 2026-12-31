@@ -886,7 +886,15 @@ per_msg:
                         strerror(errno));
                 return (int)sent;
             }
-            log_err("SOCKS sendmmsg: %s", strerror(errno));
+            /* A persistent broken carrier must not log at event-loop
+             * frequency while re-authentication is backing off. */
+            static uint64_t last_hard_diag;
+            uint64_t now = now_ms();
+            if (cfg->reauth_at == 0 || last_hard_diag == 0 ||
+                now - last_hard_diag >= 1000) {
+                last_hard_diag = now;
+                log_err("SOCKS sendmmsg: %s", strerror(errno));
+            }
             /* the tunnel socket itself is broken (not a transient
              * buffer condition): mark the session lost so the main
              * loop re-auths in place (or the legacy caller reconnects)
@@ -1384,15 +1392,58 @@ static int socks_reauth_tunnel(SocksConfig *cfg)
 {
     if (!cfg->reauth)
         return -1;
-    uint32_t old_ip = cfg->inner_ip, old_gw = cfg->gateway;
-    int old_mtu = cfg->mtu;
+    /* Do not publish the callback's new session fields before the
+     * replacement socket is usable. In particular, a nonblock failure
+     * must not leave the old fd paired with a new sid/token/header. */
+    SocksConfig staged = *cfg;
     int newfd = -1;
-    if (cfg->reauth(cfg->reauth_ud, cfg, &newfd) != 0 || newfd < 0) {
+    if (cfg->reauth(cfg->reauth_ud, &staged, &newfd) != 0 || newfd < 0) {
         cfg->reauth_at = now_ms() + SOCKS_KEEPALIVE_MS;
         log_err("SOCKS: tunnel re-auth failed; retrying in %us",
                 SOCKS_KEEPALIVE_MS / 1000);
         return -1;
     }
+    /* authenticate_ex returns a blocking UDP socket. Prepare it before
+     * touching live state, including the old DNS generation and tx queue. */
+    if (port_set_nonblock(newfd, true) != 0) {
+        log_err("SOCKS5: set nonblock on re-auth socket: %s; retrying in %us",
+                strerror(errno), SOCKS_KEEPALIVE_MS / 1000);
+        port_close(newfd);
+        cfg->reauth_at = now_ms() + SOCKS_KEEPALIVE_MS;
+        return -1;
+    }
+    /* Retire session-bound DNS workers before mutating the stack or
+     * closing the old socket. A failed rebuild has already destroyed its
+     * previous netif, so matching config fields alone do not prove that
+     * the carrier can be reused on the next attempt. */
+    bool same_carrier = g_ns.netif != NULL &&
+                        staged.inner_ip == cfg->inner_ip &&
+                        staged.gateway == cfg->gateway && staged.mtu == cfg->mtu;
+    dns_stop();
+    dns_reset();
+    if (!same_carrier) {
+        dns_session_lock();
+        bool ready = ns_init(&g_ns, staged.inner_ip, staged.gateway,
+                             (uint16_t)staged.mtu);
+        dns_session_unlock();
+        if (!ready) {
+            port_close(newfd);
+            cfg->reauth_at = now_ms() + SOCKS_KEEPALIVE_MS;
+            log_err("SOCKS: stack rebuild failed; retrying in %us",
+                    SOCKS_KEEPALIVE_MS / 1000);
+            return -1;
+        }
+    }
+    /* Publish only session-derived fields; DNS workers may concurrently
+     * read the unchanged listener/options fields through g_socks_cfg. */
+    cfg->inner_ip = staged.inner_ip;
+    cfg->gateway = staged.gateway;
+    cfg->mtu = staged.mtu;
+    cfg->sid = staged.sid;
+    cfg->token = staged.token;
+    cfg->encryption = staged.encryption;
+    memcpy(cfg->xor_key, staged.xor_key, sizeof cfg->xor_key);
+    memcpy(cfg->dns, staged.dns, sizeof cfg->dns);
     cfg->last_rx = now_ms();
     cfg->ka_fail = 0;
     cfg->reauth_at = 0;
@@ -1400,23 +1451,16 @@ static int socks_reauth_tunnel(SocksConfig *cfg)
     log_err("SOCKS: tunnel re-authenticated (sid 0x%04x, inner %u.%u.%u.%u)",
             cfg->sid, (cfg->inner_ip >> 24) & 0xff, (cfg->inner_ip >> 16) & 0xff,
             (cfg->inner_ip >> 8) & 0xff, cfg->inner_ip & 0xff);
-    /* the tunnel-DNS workers are session-bound: retire them before the
-     * old socket closes and reset the wait table for the new session */
-    dns_stop();
-    /* R25-f1 F1: publish g_dns_server_ip4 under the same DNS wait mutex the
-     * workers snapshot under (R20 contract) — dns_stop/dns_reset self-lock,
-     * but the write to g_dns_server_ip4 between them does not otherwise; an
-     * unlocked write vs the worker's unlocked read is a formal data race
-     * (the exact class R20 claimed fixed). */
-    dns_session_lock();
-    dns_set_server(cfg->dns);
-    dns_session_unlock();
-    dns_reset();
     uint8_t oh[8];
     pkt_hdr(cfg->encryption ? PT_DATA_ENC : PT_DATA, cfg->encryption,
             cfg->sid, cfg->token, oh);
-    if (cfg->inner_ip == old_ip && cfg->gateway == old_gw &&
-        cfg->mtu == old_mtu) {
+    /* DNS workers snapshot the resolver, outer header and key under
+     * this mutex (R20 publish contract). */
+    dns_session_lock();
+    dns_set_server(cfg->dns);
+    ns_set_outer(&g_ns, oh, cfg->xor_key);
+    dns_session_unlock();
+    if (same_carrier) {
         /* same carrier, fresh session: the tunnel is only the carrier, so
          * the lwIP stack and every inner connection survive untouched.
          * Drop the queued tx frames (their outer headers carry the old
@@ -1435,42 +1479,13 @@ static int socks_reauth_tunnel(SocksConfig *cfg)
                 set_flow_state(f, ST_CLOSING);
             }
         }
-        dns_session_lock();   /* R25-f1 F1: same R20 publish contract */
-        ns_set_outer(&g_ns, oh, cfg->xor_key);
-        dns_session_unlock();
         while (ns_tx_peek(&g_ns))
             ns_tx_pop(&g_ns);
         log_info("SOCKS: inner connections kept (same inner IP)");
     } else {
-        /* the server re-assigned our inner IP: rebuild the stack and
-         * re-establish every active flow on the new tunnel */
-        /* FIND-R19-F5: netif_add failure must not be swallowed — return -1
-         * so the caller re-auth retry schedule (reauth_at backoff) fixes
-         * the stack instead of running receive_vpn against a dead netif. */
-        dns_session_lock();   /* R20: publish under the DNS wait mutex */
-        if (!ns_init(&g_ns, cfg->inner_ip, cfg->gateway, (uint16_t)cfg->mtu)) {
-            dns_session_unlock();
-            /* R24-f2 F1: this fresh session fd is NOT owned by the caller
-             * (socks_reauth_swap bails on nfd<0 without installing it), so
-             * close it here or it leaks one socket per failed re-auth. */
-            port_close(newfd);
-            /* R38-L01: the other failure arms set reauth_at (the auth
-             * failure arm at :1174, = now+10s), so the :1533 retry gate
-             * picks the tunnel back up. This ns_init failure LEFT
-             * reauth_at alone: the re-auth callback had already SUCCEEDED
-             * and cleared it to 0 (the success arm at :1181), so the stale
-             * watchdog / retry / keepalive-fail gates all saw "no backoff
-             * needed" and never re-fired — a failed stack rebuild silently
-             * left the tunnel dead for up to SOCKS_RX_STALE_MS (120s).
-             * Same schedule as :1174: retry in SOCKS_KEEPALIVE_MS. */
-            cfg->reauth_at = now_ms() + SOCKS_KEEPALIVE_MS;
-            log_err("SOCKS: stack rebuild failed");
-            return -1;
-        }
-        ns_set_outer(&g_ns, oh, cfg->xor_key);
-        dns_session_unlock();
+        /* Re-establish flows only after the replacement stack is ready. */
         socks_reauth_flows();
-        log_info("SOCKS: inner IP changed; flows re-established");
+        log_info("SOCKS: inner carrier rebuilt; flows re-established");
     }
     return newfd;
 }
@@ -1492,34 +1507,26 @@ static void socks_reauth_swap(int *sockfd, int nfd, SocksConfig *cfg)
      * EMSGSIZE + throughput loss (and the M11 re-probe never sees it). */
     cfg->gso_ok = 0;   /* socks.h semantics: 0 = untried */
     cfg->gso_mss = 0;
-    /* R38-C3-2: run_socks sets the INITIAL session fd non-blocking exactly
-     * once (run_socks, "set nonblock on session socket"), but the fd a
-     * re-auth hands back comes straight from authenticate_ex -> udp_connect,
-     * which leaves it BLOCKING with SO_SNDTIMEO/SO_RCVTIMEO = 3 s. Installing
-     * that fd here would silently defeat the whole drain design: a congested
-     * uplink makes sendmmsg() sleep in the kernel for the full 3 s instead of
-     * returning EAGAIN, stalling this single event loop (accept, every flow,
-     * keepalive, DNS results) and, via the DNS worker's send under
-     * g_dns_wait_mu, blocking the receive path too. Same fix as proxy.c's
-     * run_pump applies to every session socket.
-     *
-     * Rollback (same ownership rule as the nfd < 0 early return above): the
-     * new fd is closed HERE, *sockfd/g_sockfd keep the OLD — still
-     * non-blocking — socket, and nothing in cfg points at the closed fd, so
-     * run_socks teardown still closes exactly one fd and the callers' `nfd`
-     * bookkeeping (which tests socks_reauth_tunnel's return, not this swap)
-     * stays valid. cfg->gso_ok/gso_mss above are merely back to "untried"
-     * for the old socket and the next batch re-probes it. The next attempt
-     * is failure-driven (stale watchdog / keepalive-fail / CLOSE path), not
-     * the reauth_at schedule: a SUCCESSFUL tunnel clears reauth_at to 0. */
-    if (port_set_nonblock(nfd, true) != 0) {
-        log_err("SOCKS5: set nonblock on re-auth socket: %s", strerror(errno));
-        port_close(nfd);
-        return;
-    }
+    /* socks_reauth_tunnel has already configured the new fd nonblocking;
+     * no fallible socket initialization remains after publishing its
+     * session fields. */
     port_close(*sockfd);
     *sockfd = nfd;
     g_sockfd = nfd;
+}
+
+/* An unusable stack or persistent hard socket error can otherwise
+ * wake the event loop continuously during a failed re-auth's backoff.
+ * Bound the pause for stop responsiveness and respect the actual retry
+ * deadline. A live carrier gets its next normal I/O round after this
+ * short pause, so it can recover even before a re-auth succeeds. */
+static void socks_reauth_backoff_wait(const SocksConfig *cfg)
+{
+    uint64_t now = now_ms();
+    if (!g_stop && !g_user_stop && cfg->reauth_at > now) {
+        uint64_t remain = cfg->reauth_at - now;
+        port_sleep_ms((unsigned)(remain < 100 ? remain : 100));
+    }
 }
 
 int run_socks(int sockfd, SocksConfig *cfg) {
@@ -1761,24 +1768,42 @@ int run_socks(int sockfd, SocksConfig *cfg) {
             int nfd = socks_reauth_tunnel(cfg);
             socks_reauth_swap(&sockfd, nfd, cfg);
         }
+        /* ns_init tears down the previous stack before netif_add can
+         * fail. Until the scheduled rebuild succeeds, do not accept,
+         * feed packets to lwIP or operate on old flow indices. Sleep
+         * briefly instead of polling a potentially readable old fd;
+         * the stop flag and retry deadline are checked each round. */
+        if (g_ns.netif == NULL) {
+            socks_reauth_backoff_wait(cfg);
+            continue;
+        }
         /* flush leftover tx items first: their segment pointers stay
          * valid only until receive_vpn's handle_rx drop/compact moves
          * the retransmit table */
-        sock_drain_tx(sockfd, cfg);
+        /* A hard send error from last round is already pending: don't
+         * send the same queued frames again before handling it. */
+        if (!cfg->session_lost)
+            sock_drain_tx(sockfd, cfg);
         if (cfg->session_lost) {
-            /* a hard send error killed the tunnel socket: re-auth in
-             * place (callback) or legacy exit for the caller loop.
-             * session_lost is cleared inside socks_reauth_tunnel on
-             * success; on failure it stays cleared so the retry runs
-             * on the reauth_at schedule instead of every loop round. */
-            int nfd = socks_reauth_tunnel(cfg);
-            socks_reauth_swap(&sockfd, nfd, cfg);
-            if (nfd < 0 && !cfg->reauth) {
-                break;
-            } else if (nfd < 0) {
+            /* Share the re-auth deadline with all other loss triggers:
+             * a persistent send error used to invoke a failed callback
+             * on every round despite its scheduled 10-second backoff. */
+            if (!cfg->reauth)
+                break;   /* legacy caller reconnects */
+            int nfd = -1;
+            if (cfg->reauth_at == 0 || now_ms() >= cfg->reauth_at) {
+                nfd = socks_reauth_tunnel(cfg);
+                socks_reauth_swap(&sockfd, nfd, cfg);
+            }
+            if (nfd < 0) {
                 cfg->session_lost = false;
+                socks_reauth_backoff_wait(cfg);
+                if (g_stop || g_user_stop)
+                    break;
             }
         }
+        if (g_ns.netif == NULL)
+            continue;
         /* the queue drained: let lwIP retry output it held on ERR_MEM */
         ns_tx_kick(&g_ns);
         send_vpn_keepalive(sockfd, cfg, &last_ka);
@@ -1799,6 +1824,8 @@ int run_socks(int sockfd, SocksConfig *cfg) {
                 break;
             }
         }
+        if (g_ns.netif == NULL)
+            continue;
         accept_connections(listener);
         if (receive_vpn(sockfd, cfg) < 0) {
             /* server CLOSE / hard recv error: re-auth in place when a
@@ -1846,6 +1873,8 @@ int run_socks(int sockfd, SocksConfig *cfg) {
                 cfg->session_lost = false;
             }
         }
+        if (g_ns.netif == NULL)
+            continue;
         service_local_inputs(g_flows);
         handle_dns_results();
         /* consume the rxq BEFORE ns_tick advertises the window: an
@@ -1875,6 +1904,11 @@ int run_socks(int sockfd, SocksConfig *cfg) {
             d = kad;
         if (ctd < d)
             d = ctd;
+        if (cfg->reauth_at != 0) {
+            int64_t retryd = (int64_t)cfg->reauth_at - (int64_t)now_ms();
+            if (retryd < d)
+                d = retryd;
+        }
         if (d < 1)
             d = 1;      /* never busy-poll: an expired RTO would otherwise
                          * make ns_tick return 0 and burn a core */
@@ -1897,12 +1931,14 @@ int run_socks(int sockfd, SocksConfig *cfg) {
      * pointer on a later re-entry or from another thread. */
     g_socks_cfg = NULL;
 
-    for (int i = 0; i < MAX_FLOWS; i++) {
-        if (g_flows[i].active)
-            ns_abort(&g_ns, g_flows[i].ns_idx);
+    if (g_ns.netif != NULL) {
+        for (int i = 0; i < MAX_FLOWS; i++) {
+            if (g_flows[i].active)
+                ns_abort(&g_ns, g_flows[i].ns_idx);
+        }
+        ns_tick(&g_ns, now_ms());
+        sock_drain_tx(sockfd, cfg);
     }
-    ns_tick(&g_ns, now_ms());
-    sock_drain_tx(sockfd, cfg);
     {
         buf_t p;
         buf_init(&p);

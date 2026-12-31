@@ -557,6 +557,12 @@ option(BUILD_TESTING "Build the SOCKS5 handshake test harness" OFF)
 if(BUILD_TESTING)
   add_executable(socks_handshake_harness tests/socks_handshake_harness.c)
   target_link_libraries(socks_handshake_harness PRIVATE iwan_core)
+  # Fault-injected re-auth socket setup; uses only local descriptors.
+  add_executable(socks_reauth_harness tests/socks_reauth_harness.c
+                                      tests/socks_reauth_bridge_fault.c)
+  target_link_libraries(socks_reauth_harness PRIVATE iwan_core)
+  add_executable(socks_reauth_send_harness tests/socks_reauth_send_harness.c)
+  target_link_libraries(socks_reauth_send_harness PRIVATE iwan_core)
   # Root-free data-plane test: the lwIP bridge uploads a pattern through the
   # upload path against an in-process fake TCP peer and verifies the
   # echo (exercises tcp_write / tcp_recv / netif output / rx). Only meaningful
@@ -583,7 +589,10 @@ if(BUILD_TESTING)
             "$<TARGET_FILE:lwip_data_harness>" --connect-reply
     COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_CONNS=16
             "$<TARGET_FILE:lwip_fairness_harness>"
-    DEPENDS lwip_data_harness lwip_fairness_harness
+    COMMAND "$<TARGET_FILE:socks_reauth_harness>"
+    COMMAND "$<TARGET_FILE:socks_reauth_send_harness>"
+    DEPENDS lwip_data_harness lwip_fairness_harness socks_reauth_harness
+            socks_reauth_send_harness
     USES_TERMINAL VERBATIM)
   # R47-FIXA-I1: relay RFC1929 auth-loop regression harness. Drives the REAL
   # relay (relay_proxy_start -> rp_conn_main -> rp_handle_socks) as a SOCKS5
@@ -649,7 +658,7 @@ if(IWAN_STRICT)
     list(APPEND _iwan_strict_flags ${IWAN_STRICT_EXTRA_NOWERROR_FLAGS})
   endif()
   foreach(_tgt iwan_core iwan_oidc iwan-client iwan-client-oidc iwan-server
-               socks_handshake_harness lwip_data_harness lwip_fairness_harness
+               socks_handshake_harness socks_reauth_harness socks_reauth_send_harness lwip_data_harness lwip_fairness_harness
                relay_socks_harness)
     if(TARGET ${_tgt})
       target_compile_options(${_tgt} PRIVATE ${_iwan_strict_flags})
