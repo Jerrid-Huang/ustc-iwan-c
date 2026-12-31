@@ -121,8 +121,16 @@ The client nonce is a fresh 32-bit random value.
 6. TLV AUTH_VERIFY (6-byte TLV, 4-byte value: **echo of the client's nonce**)
 
 The reference server may omit the final AUTH_VERIFY TLV — a **49-byte ACK** —
-and clients must accept it. (AUTH_VERIFY is required in OPEN but optional in
-ACK.)
+and clients must accept it. (AUTH_VERIFY is required in the initial OPEN
+but optional in ACK.)
+
+Some OIDC gateways use a separate verification-echo response before the
+complete configuration ACK (reference: yyy1mu/ustc-iwan v26.11.1).
+The client must verify the echo against the current username and nonce
+and pass the existing header, token, and length checks before requesting
+configuration once on the same socket. This response alone is not a
+successful tunnel ACK. All existing complete-ACK checks apply to the final
+response; failures and timeouts do not select a different authentication mode.
 
 ### OPEN_REJECT (server → client)
 
@@ -179,13 +187,15 @@ The data session key is separate: `session_key = MD5(username || password)`.
   retries.
 - A received-but-invalid reply (bad signature, wrong nonce echo, …) **aborts
   immediately without retry**.
+- OIDC-only: an exact, validated verification-echo response (as above)
+  permits one configuration request on the same socket.
 
 ### Server side
 
 - Rate-limit OPEN at **20/s/source**.
 - Require `len >= 24` and a valid signature.
 - Username policy: **≤ 63 bytes** (server-side policy; the wire allows 253).
-- A missing AUTH_VERIFY TLV is **rejected**.
+- This repository's classic server rejects a missing AUTH_VERIFY TLV.
 - Password check: **constant-time compare** of the received T_PASSWORD against
   the locally computed `encrypt_password()` for the claimed username.
 - On success: `session key = MD5(user || pass)`; **one session slot per user** —
@@ -234,7 +244,9 @@ and a coordinated client/server release.
 ## 12. Interop quirks (the reference server, memorized)
 
 - Signature key is the string `"mw"` (not a real key).
-- AUTH_VERIFY: **required in OPEN**, optional in ACK.
+- Classic handshake: AUTH_VERIFY **required in OPEN**, optional in ACK.
+  The OIDC verification-echo sequence is a separate, guarded client path
+  for gateways using that protocol variant.
 - OPEN must carry sid = 0 and tok = 0.
 - ECHO_RES echoes the request's sid/tok (server) versus the session's sid/tok
   (client) — the two sides disagree; the frame is never handled anyway.

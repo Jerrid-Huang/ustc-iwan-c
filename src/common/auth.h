@@ -39,5 +39,9 @@ enum do_auth_style {
 };
 int do_auth(const char *server, uint16_t port, const uint8_t *open_pkt, size_t open_len,
             uint32_t nonce, int style, AuthResult *r);
+/* OIDC-only negotiation: user is the nonempty username in the original
+ * build_open packet. A verified echo may request a second, complete ACK. */
+int do_auth_oidc(const char *server, uint16_t port, const uint8_t *open_pkt,
+                 size_t open_len, uint32_t nonce, const char *user, AuthResult *r);
 
 #endif

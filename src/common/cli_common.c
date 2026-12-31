@@ -98,7 +98,9 @@ int authenticate_ex_salted(const char *user, const char *password,
         buf_free(&open);
         return -2;   /* username too long */
     }
-    int fd = do_auth(server, port, open.data, open.len, nonce, style, res);
+    int fd = style == DO_AUTH_OIDC
+        ? do_auth_oidc(server, port, open.data, open.len, nonce, user, res)
+        : do_auth(server, port, open.data, open.len, nonce, style, res);
     buf_free(&open);
     if (fd < 0)
         return -3;   /* handshake failed */
