@@ -155,6 +155,42 @@ static bool ack_tlv(uint8_t typ, const uint8_t *val, uint8_t vlen, void *ud)
     return true;
 }
 
+/* Diagnostics only, after the existing length/signature/token guards.
+ * Walk the bounded TLV envelope (including headers after a callback stopped)
+ * without interpreting or copying any value bytes. Lengths include the two
+ * header bytes, matching tlv_put/parse_tlvs. A malformed envelope may hide
+ * subsequent types, so "not seen" does not assert their absence. */
+static void ack_error(const uint8_t *buf, size_t len, const char *reason,
+                      char *errmsg, size_t errmsg_sz)
+{
+    const uint8_t *p = buf + IWAN_CTRL_LEN;
+    size_t remain = len - IWAN_CTRL_LEN;
+    char types[128] = "";
+    size_t used = 0;
+    bool av_seen = false;
+
+    while (remain >= 2) {
+        unsigned typ = p[0], tl = p[1];
+        if (typ == T_AUTH_VERIFY)
+            av_seen = true;
+        /* At most 15 complete headers in the 31-byte ACK payload.
+         * Keep a bound even if the caller's envelope limit changes. */
+        int n = snprintf(types + used, sizeof types - used, "%s%02x/%u",
+                         used ? " " : "", typ, tl);
+        if (n < 0 || (size_t)n >= sizeof types - used)
+            break;
+        used += (size_t)n;
+        if (tl < 2 || tl > remain)
+            break;
+        p += tl;
+        remain -= tl;
+    }
+    set_err(errmsg, errmsg_sz,
+            "%s (ACK len=%lluB, AUTH_VERIFY=%s, TLVs(type/len)=%s%s)",
+            reason, (unsigned long long)len, av_seen ? "seen" : "not-seen",
+            types[0] ? types : "none", remain ? "; incomplete TLV envelope" : "");
+}
+
 static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
                AuthResult *r, char *errmsg, size_t errmsg_sz)
 {
@@ -215,20 +251,16 @@ static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
         return false;
     }
     if (t != PT_OPEN_ACK) {
-        size_t tl = len > IWAN_CTRL_LEN ? (size_t)(len - IWAN_CTRL_LEN) : 0;
-        char *hex = malloc(2 * tl + 1);
-        if (!hex)
-            oom_abort();
-        hex_encode(buf + IWAN_CTRL_LEN, tl, hex);
-        set_err(errmsg, errmsg_sz, "unexpected type 0x%02x tlvs=%s", t, hex);
-        free(hex);
+        set_err(errmsg, errmsg_sz, "unexpected type 0x%02x len=%lluB",
+                (unsigned)t, (unsigned long long)len);
         return false;
     }
     /* ACK is exactly 49-55 bytes on the wire (PROTOCOL.md): header 8 +
      * sig 16 + TLVs 25-31. Anything larger is malformed rather than an
      * extension, so cap it before trusting the TLVs. */
     if (len > IWAN_CTRL_LEN + 31) {
-        set_err(errmsg, errmsg_sz, "oversized ACK");
+        set_err(errmsg, errmsg_sz, "oversized ACK (len=%lluB)",
+                (unsigned long long)len);
         return false;
     }
     if (!verify_sig(buf, len)) {
@@ -259,27 +291,30 @@ static bool parse_ack(const uint8_t *buf, size_t len, uint32_t expect_nonce,
     ctx.expect = expect_nonce;
     if (parse_tlvs(buf + IWAN_CTRL_LEN, len - IWAN_CTRL_LEN, ack_tlv,
                    &ctx) != 0) {
-        set_err(errmsg, errmsg_sz, "malformed TLVs");
+        ack_error(buf, len, "malformed TLVs", errmsg, errmsg_sz);
+        return false;
+    }
+    /* parse_tlvs returns success when the callback requests a stop. Report
+     * that error before looking at got, which may then be incomplete.
+     * T_AUTH_VERIFY remains optional, but when present must have the exact
+     * length and expected echo. Never include the echo in diagnostics. */
+    if (ctx.err) {
+        const char *reason = ctx.err == 1 ? "AV wrong len" :
+                             ctx.err == 2 ? "AV mismatch" : "short TLV";
+        ack_error(buf, len, reason, errmsg, errmsg_sz);
         return false;
     }
     /* R23-F1: the reference server always sends these four; accepting a
      * bare/partial ACK as success would let a forged (header-sig-only)
      * frame report a bogus "auth OK" with no tun/gw/dns/mtu at all. */
     if ((ctx.got & 0x0F) != 0x0F) {
-        set_err(errmsg, errmsg_sz, "ACK missing mandatory TLVs");
+        char missing[64];
+        snprintf(missing, sizeof missing, "ACK missing mandatory TLVs:%s%s%s%s",
+                 (ctx.got & 1u) ? "" : " ip", (ctx.got & 2u) ? "" : " gw",
+                 (ctx.got & 4u) ? "" : " dns", (ctx.got & 8u) ? "" : " mtu");
+        ack_error(buf, len, missing, errmsg, errmsg_sz);
         return false;
     }
-    /* T_AUTH_VERIFY is optional on the wire: the reference server's
-     * OPEN_ACK omits it, so requiring it breaks production interop.
-     * When present it is still strictly verified (len + nonce echo). */
-    if (ctx.err == 1)
-        set_err(errmsg, errmsg_sz, "AV wrong len");
-    else if (ctx.err == 2)
-        set_err(errmsg, errmsg_sz, "AV mismatch %08x", ctx.echo);
-    else if (ctx.err == 3)
-        set_err(errmsg, errmsg_sz, "short TLV");
-    if (ctx.err)
-        return false;
     return true;
 }
 

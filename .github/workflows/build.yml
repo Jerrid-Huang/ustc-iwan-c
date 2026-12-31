@@ -112,6 +112,8 @@ jobs:
         run: cmake --build build --target check-https-cas
       - name: Offline OIDC line metadata
         run: cmake --build build --target check-oidc-metadata
+      - name: Offline ACK diagnostics
+        run: cmake --build build --target check-ack-diagnostics
 
       - name: Smoke test
         run: |
@@ -296,6 +298,8 @@ jobs:
         run: ./bin/https_ca_harness
       - name: Offline OIDC line metadata (ASan+UBSan)
         run: ./bin/oidc_metadata_harness
+      - name: Offline ACK diagnostics (ASan+UBSan)
+        run: ./bin/ack_diagnostics_harness
 
       - name: Prepared UDP carrier and half-close (ASan+UBSan)
         run: |
@@ -653,7 +657,8 @@ jobs:
           set -euo pipefail
           for b in bin/lwip_data_harness.exe bin/lwip_fairness_harness.exe \
                    bin/socks_reauth_harness.exe bin/socks_reauth_send_harness.exe \
-                   bin/port_batch_harness.exe bin/oidc_metadata_harness.exe; do
+                   bin/port_batch_harness.exe bin/oidc_metadata_harness.exe \
+                   bin/ack_diagnostics_harness.exe; do
             if ! file "$b" | grep -q '${{ matrix.pe }}'; then
               echo "::error::$b is not a ${{ matrix.pe }} binary"
               exit 1
@@ -677,6 +682,7 @@ jobs:
             bin/socks_reauth_send_harness.exe
             bin/port_batch_harness.exe
             bin/oidc_metadata_harness.exe
+            bin/ack_diagnostics_harness.exe
           retention-days: 3
           if-no-files-found: error
 
@@ -772,6 +778,8 @@ jobs:
         run: .\port_batch_harness.exe
       - name: Offline OIDC line metadata
         run: .\oidc_metadata_harness.exe
+      - name: Offline ACK diagnostics
+        run: .\ack_diagnostics_harness.exe
 
   # Test 32-bit Windows binaries under WoW64 on a real Windows host.
   windows-upload-i686:
@@ -874,7 +882,8 @@ jobs:
           for b in bin/iwan-client.exe bin/iwan-client-oidc.exe \
                    bin/lwip_data_harness.exe bin/lwip_fairness_harness.exe \
                    bin/socks_reauth_harness.exe bin/socks_reauth_send_harness.exe \
-                   bin/port_batch_harness.exe bin/oidc_metadata_harness.exe; do
+                   bin/port_batch_harness.exe bin/oidc_metadata_harness.exe \
+                   bin/ack_diagnostics_harness.exe; do
             if ! file "$b" | grep -qiE 'PE32\+.*(aarch64|arm64)'; then
               echo "::error::$b is not a PE32+ aarch64 binary"
               exit 1
@@ -897,6 +906,7 @@ jobs:
             bin/socks_reauth_send_harness.exe
             bin/port_batch_harness.exe
             bin/oidc_metadata_harness.exe
+            bin/ack_diagnostics_harness.exe
           retention-days: 3
           if-no-files-found: error
 
@@ -1054,6 +1064,8 @@ jobs:
         run: cmake --build build --target check-https-cas
       - name: Offline OIDC line metadata
         run: cmake --build build --target check-oidc-metadata
+      - name: Offline ACK diagnostics
+        run: cmake --build build --target check-ack-diagnostics
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

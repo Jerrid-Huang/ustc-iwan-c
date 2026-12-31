@@ -565,6 +565,12 @@ if(BUILD_TESTING)
   target_link_libraries(socks_reauth_send_harness PRIVATE iwan_core)
   add_executable(port_batch_harness tests/port_batch_harness.c)
   target_link_libraries(port_batch_harness PRIVATE iwan_core)
+  add_executable(ack_diagnostics_harness tests/ack_diagnostics_harness.c)
+  target_link_libraries(ack_diagnostics_harness PRIVATE iwan_core)
+  add_custom_target(check-ack-diagnostics
+    COMMAND "$<TARGET_FILE:ack_diagnostics_harness>"
+    DEPENDS ack_diagnostics_harness
+    USES_TERMINAL VERBATIM)
   add_executable(oidc_metadata_harness tests/oidc_metadata_harness.c)
   target_link_libraries(oidc_metadata_harness PRIVATE iwan_oidc iwan_core)
   if(APPLE)
