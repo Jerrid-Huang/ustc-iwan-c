@@ -18,8 +18,7 @@
 #ifndef IWAN_NT_AGG_H
 #define IWAN_NT_AGG_H
 
-#include <stddef.h>
-#include <stdint.h>
+#include "iwan_nt_types.h"
 
 /* One slot per route, the same number as IWAN_NT_INGRESS_ROUTE_MAX and
  * IWAN_NT_CREDENTIALS_ROUTE_MAX; the transport asserts the equality. */

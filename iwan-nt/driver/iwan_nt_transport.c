@@ -1,6 +1,6 @@
 #include "iwan_nt_transport.h"
 
-#include <stddef.h>
+#include "iwan_nt_types.h"
 
 #include "iwan_nt_string.h"
 

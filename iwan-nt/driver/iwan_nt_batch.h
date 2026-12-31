@@ -10,8 +10,7 @@
 #ifndef IWAN_NT_BATCH_H
 #define IWAN_NT_BATCH_H
 
-#include <stddef.h>
-#include <stdint.h>
+#include "iwan_nt_types.h"
 
 /* The miniport's staging batch size; Groups may never exceed this. */
 #define IWAN_NT_BATCH_MAX 32u
