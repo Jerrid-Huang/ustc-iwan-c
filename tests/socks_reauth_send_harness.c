@@ -10,7 +10,8 @@
 
 enum scenario {
     RENEW, OLD_RECOVERS, STOP_BACKOFF, TRANSIENT, LEGACY,
-    STOP_FIRST_SEND, STOP_RETRY_SEND, STOP_AFTER_SEND, STOP_IN_REAUTH
+    STOP_FIRST_SEND, STOP_RETRY_SEND, STOP_AFTER_SEND, STOP_IN_REAUTH,
+    STOP_DURING_RECV
 };
 struct test_case {
     enum scenario mode;
@@ -20,7 +21,7 @@ struct test_case {
     atomic_bool done, thread_error;
     uint64_t attempt_at[2];
     uint64_t stopped_at;
-    unsigned hard_sends, transient_sends, old_sends, new_sends;
+    unsigned hard_sends, transient_sends, old_sends, new_sends, recv_faults;
 };
 static struct test_case *running;
 static void stop_test(void);
@@ -44,7 +45,8 @@ static int inject_sendmmsg(int fd, struct mmsghdr *msgs, unsigned vlen, int flag
                 errno = EAGAIN;
                 return -1;
             }
-        } else if (t->mode != OLD_RECOVERS || atomic_load(&t->attempts) == 0) {
+        } else if (t->mode != STOP_DURING_RECV &&
+                   (t->mode != OLD_RECOVERS || atomic_load(&t->attempts) == 0)) {
             ++t->hard_sends;
             maybe_stop_during_send(t);
             errno = EIO;
@@ -55,7 +57,7 @@ static int inject_sendmmsg(int fd, struct mmsghdr *msgs, unsigned vlen, int flag
     if (t && n > 0) {
         if (fd == t->oldfd) {
             t->old_sends += (unsigned)n;
-            stop_test();
+            if (t->mode != STOP_DURING_RECV) stop_test();
         } else if (fd == t->replacement) {
             t->new_sends += (unsigned)n;
             stop_test();
@@ -69,6 +71,7 @@ static ssize_t observe_sendmsg(int fd, const struct msghdr *msg, int flags)
     struct test_case *t = running;
     /* An old-fd GSO attempt must also fail under the hard-error fault. */
     if (t && fd == t->oldfd && t->mode != TRANSIENT &&
+        t->mode != STOP_DURING_RECV &&
         (t->mode != OLD_RECOVERS || atomic_load(&t->attempts) == 0)) {
         ++t->hard_sends;
         maybe_stop_during_send(t);
@@ -79,7 +82,7 @@ static ssize_t observe_sendmsg(int fd, const struct msghdr *msg, int flags)
     if (t && n > 0) {
         if (fd == t->oldfd) {
             ++t->old_sends;
-            stop_test();
+            if (t->mode != STOP_DURING_RECV) stop_test();
         } else if (fd == t->replacement) {
             ++t->new_sends;
             stop_test();
@@ -89,12 +92,31 @@ static ssize_t observe_sendmsg(int fd, const struct msghdr *msg, int flags)
 }
 
 static int observe_poll(struct pollfd *fds, nfds_t nfds, int timeout);
+static int observe_recvmmsg(int fd, struct mmsghdr *msgs, unsigned count,
+                           int flags, struct timespec *timeout)
+{
+    struct test_case *t = running;
+    /* First allow a complete local CONNECT request to generate its SYN.
+     * Then inject an ordinary local carrier receive error concurrently
+     * with explicit shutdown, before the receive-error branch can retry. */
+    if (t && t->mode == STOP_DURING_RECV && fd == t->oldfd &&
+        t->old_sends > 0 && t->recv_faults == 0) {
+        ++t->recv_faults;
+        t->stopped_at = now_ms();
+        stop_test();
+        errno = EIO;
+        return -1;
+    }
+    return port_recvmmsg(fd, msgs, count, flags, timeout);
+}
 
+#define port_recvmmsg observe_recvmmsg
 #define port_sendmmsg inject_sendmmsg
 #define port_sendmsg observe_sendmsg
 #define port_poll observe_poll
 #include "../src/common/socks.c"
 #undef port_poll
+#undef port_recvmmsg
 #undef port_sendmsg
 #undef port_sendmmsg
 
@@ -312,6 +334,11 @@ static bool run_case(enum scenario mode)
              t.stopped_at > 0 && stop_ms < 1500 && cfg.reauth_at > ended &&
              !cfg.session_lost;
         break;
+    case STOP_DURING_RECV:
+        ok = ok && result == 0 && attempts == 0 && t.old_sends > 0 &&
+             t.recv_faults == 1 && t.stopped_at > 0 && stop_ms < 1500 &&
+             cfg.reauth_at == 0 && !cfg.session_lost;
+        break;
     }
     printf("%s: scenario=%d attempts=%u gap_ms=%llu hard_sends=%u old_sends=%u "
            "new_sends=%u stop_ms=%llu result=%d\n", ok ? "PASS" : "FAIL",
@@ -329,7 +356,7 @@ int main(void)
 {
     port_socket_init();
     unsigned failures = 0;
-    for (int i = RENEW; i <= STOP_IN_REAUTH; i++)
+    for (int i = RENEW; i <= STOP_DURING_RECV; i++)
         if (!run_case((enum scenario)i)) ++failures;
     return failures ? 1 : 0;
 }
