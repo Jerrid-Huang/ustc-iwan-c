@@ -95,6 +95,7 @@ static void flowdbg(const Flow *f, const char *why)
 
 uint64_t g_next_id = 1;
 int g_flow_len;         /* active count */
+int g_flow_end;         /* one past the last active slot; gaps stay in place */
 
 void queue_flow_output(Flow *f, const uint8_t *data, size_t n) {
     buf_put(&f->output, data, n);
@@ -228,6 +229,9 @@ Flow *flow_alloc(struct sockaddr_in *peer) {
         log_debug("[flow %lu] local client %s:%u", (unsigned long)f->id,
                   peer_s, ntohs(peer->sin_port));
     }
+    int end = (int)(f - g_flows) + 1;
+    if (end > g_flow_end)
+        g_flow_end = end;
     g_flow_len++;
     return f;
 }
@@ -271,6 +275,8 @@ void flow_free(Flow *f) {
     f->active = 0;
     f->ns_idx = -1;
     g_flow_len--;
+    while (g_flow_end > 0 && !g_flows[g_flow_end - 1].active)
+        g_flow_end--;
     if (debug_enabled())
         log_debug("[flow %lu] closed", (unsigned long)f->id);
 }
@@ -994,7 +1000,7 @@ int64_t next_conn_timeout_ms(void)
 {
     int64_t d = INT64_MAX;
     uint64_t now = now_ms();
-    for (int i = 0; i < MAX_FLOWS; i++) {
+    for (int i = 0; i < g_flow_end; i++) {
         Flow *f = &g_flows[i];
         if (f->active && (f->state == ST_GREETING ||
                           f->state == ST_REQUEST ||
@@ -1009,7 +1015,7 @@ int64_t next_conn_timeout_ms(void)
 }
 
 void update_tcp_states(void) {
-    for (int i = 0; i < MAX_FLOWS; i++) {
+    for (int i = 0; i < g_flow_end; i++) {
         Flow *f = &g_flows[i];
         if (!f->active)
             continue;
@@ -1184,7 +1190,7 @@ void service_local_inputs(Flow *fs) {
      * write another flow's connection). ST_CONNECTING is handled by
      * update_tcp_states later this round (it needs term_reason for the
      * reply), and its dead slot is still reap_pending-protected today. */
-    for (int i = 0; i < MAX_FLOWS; i++) {
+    for (int i = 0; i < g_flow_end; i++) {
         Flow *f = &fs[i];
         if (f->active && f->state != ST_CONNECTING && flow_conn_dead(f)) {
             ns_flow_unref(f->ns_idx);   /* FIND-R2-5: release the slot ref */
@@ -1192,7 +1198,7 @@ void service_local_inputs(Flow *fs) {
             set_flow_state(f, ST_CLOSING);
         }
     }
-    for (int i = 0; i < MAX_FLOWS; i++) {
+    for (int i = 0; i < g_flow_end; i++) {
         Flow *f = &fs[i];
         if (!f->active || f->local_eof)
             continue;
@@ -1414,7 +1420,7 @@ void service_local_inputs(Flow *fs) {
 }
 
 void service_local_outputs(void) {
-    for (int i = 0; i < MAX_FLOWS; i++) {
+    for (int i = 0; i < g_flow_end; i++) {
         Flow *f = &g_flows[i];
         if (!f->active)
             continue;
@@ -1590,7 +1596,7 @@ void service_local_outputs(void) {
 }
 
 void reap_flows(void) {
-    for (int i = 0; i < MAX_FLOWS; i++) {
+    for (int i = 0; i < g_flow_end; i++) {
         Flow *f = &g_flows[i];
         int removable = 0;
         if (!f->active)

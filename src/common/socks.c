@@ -129,7 +129,7 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms)
         fmap[n] = NULL;
         n++;
     }
-    for (int i = 0; i < MAX_FLOWS; i++) {
+    for (int i = 0; i < g_flow_end; i++) {
         Flow *f = &g_flows[i];
         if (!f->active)
             continue;
