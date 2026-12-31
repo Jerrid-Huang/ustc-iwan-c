@@ -406,6 +406,103 @@ out:
     return rc;
 }
 
+/* A fake peer has just established a real local flow. Verify the exact
+ * success reply, including early inner data before the next output pass:
+ * the normal drain must preserve reply-before-banner order. */
+static int check_connect_reply(void)
+{
+    int client = -1, server = -1;
+    int rc = 1;
+    struct sockaddr_in peer = {0};
+    port_socket_init();
+    if (loopback_pair(&client, &server) < 0)
+        goto out;
+    g_flows = calloc(MAX_FLOWS, sizeof *g_flows);
+    if (!g_flows)
+        goto out;
+    Flow *f = flow_alloc(&peer);
+    if (!f)
+        goto out;
+    f->fd = server;
+    server = -1;
+    f->ns_idx = ns_flow_ref(g_conn);
+    f->lport = CLIENT_PORT;
+    f->target_af = g_ipv6 ? 6 : 4;
+    f->http_mode = f->http_connect = getenv("IWAN_TEST_HTTP") != NULL;
+    set_flow_state(f, ST_CONNECTING);
+
+    const TxItem *it;
+    while ((it = ns_tx_peek(&g_ns)) != NULL) {
+        peer_feed(ns_tx_item_buf(it) + 8, ns_tx_item_len(it) - 8);
+        ns_tx_pop(&g_ns);
+    }
+
+    static const uint8_t banner[] = "server banner";
+    bool early = getenv("IWAN_TEST_BANNER") != NULL;
+    if (early)
+        peer_reply(g_server_seq, g_client_seq, 0x18, banner,
+                   sizeof banner - 1, 0, 0);
+    TcpConn *c = ns_conn(&g_ns, g_conn);
+    if (!c || c->state != NS_ESTABLISHED ||
+        c->rxq.len != (early ? sizeof banner - 1 : 0))
+        goto free_flow;
+
+    update_tcp_states();
+    if (f->state != ST_ESTABLISHED || !f->reply_sent)
+        goto free_flow;
+    service_local_outputs();
+
+    uint8_t expect[128], got[128];
+    size_t want;
+    if (f->http_mode) {
+        static const char reply[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
+        memcpy(expect, reply, sizeof reply - 1);
+        want = sizeof reply - 1;
+    } else if (g_ipv6) {
+        expect[0] = 5; expect[1] = 0; expect[2] = 0; expect[3] = 4;
+        ip6_derive_ula(CLIENT_IP, expect + 4);
+        expect[20] = (uint8_t)(CLIENT_PORT >> 8);
+        expect[21] = (uint8_t)CLIENT_PORT;
+        want = 22;
+    } else {
+        expect[0] = 5; expect[1] = 0; expect[2] = 0; expect[3] = 1;
+        u32_ip4(CLIENT_IP, expect + 4);
+        expect[8] = (uint8_t)(CLIENT_PORT >> 8);
+        expect[9] = (uint8_t)CLIENT_PORT;
+        want = 10;
+    }
+    if (early) {
+        memcpy(expect + want, banner, sizeof banner - 1);
+        want += sizeof banner - 1;
+    }
+    size_t total = 0;
+    uint64_t deadline = now_ms() + 1000u;
+    while (total < want && now_ms() < deadline) {
+        struct pollfd poll = {.fd = PORT_FD_ARG(client), .events = POLLIN};
+        if (port_poll(&poll, 1, 50) <= 0)
+            continue;
+        ssize_t n = port_recv(client, got + total, want - total, 0);
+        if (n > 0)
+            total += (size_t)n;
+        else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+            break;
+    }
+    if (total == want && memcmp(expect, got, want) == 0) {
+        puts("PASS: exact CONNECT reply and early banner ordering");
+        rc = 0;
+    }
+free_flow:
+    flow_free(f);
+out:
+    free(g_flows);
+    g_flows = NULL;
+    if (server >= 0)
+        port_close(server);
+    if (client >= 0)
+        port_close(client);
+    return rc;
+}
+
 /* TIME_WAIT pcbs do not invoke bridge_err when lwIP frees them. Exercise
  * a stale reference when the pool entry is freed and then immediately
  * allocated for another slot, plus synchronous callback reclamation. */
@@ -471,8 +568,9 @@ int main(int argc, char **argv)
 {
     bool socket_case = argc == 2 && strcmp(argv[1], "--socket") == 0;
     bool lifetime = argc == 2 && strcmp(argv[1], "--lifetime") == 0;
-    if (argc != 1 && !socket_case && !lifetime) {
-        fprintf(stderr, "usage: %s [--socket|--lifetime]\n", argv[0]);
+    bool connect_reply = argc == 2 && strcmp(argv[1], "--connect-reply") == 0;
+    if (argc != 1 && !socket_case && !lifetime && !connect_reply) {
+        fprintf(stderr, "usage: %s [--socket|--lifetime|--connect-reply]\n", argv[0]);
         return 2;
     }
     g_reorder = getenv("IWAN_TEST_REORDER") != NULL;
@@ -502,7 +600,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (lifetime) {
+    if (lifetime || connect_reply) {
         g_total = PATTERN_LEN;
         g_bench = 0;
     }
@@ -546,6 +644,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (connect_reply) {
+        int rc = check_connect_reply();
+        free(pattern);
+        return rc;
+    }
     if (socket_case) {
         int rc = run_socket_case(pattern);
         free(pattern);

@@ -571,6 +571,11 @@ if(BUILD_TESTING)
     COMMAND "$<TARGET_FILE:lwip_data_harness>" --lifetime
     COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1
             "$<TARGET_FILE:lwip_data_harness>" --lifetime
+    COMMAND "$<TARGET_FILE:lwip_data_harness>" --connect-reply
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1 IWAN_TEST_BANNER=1
+            "$<TARGET_FILE:lwip_data_harness>" --connect-reply
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_HTTP=1 IWAN_TEST_BANNER=1
+            "$<TARGET_FILE:lwip_data_harness>" --connect-reply
     COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_CONNS=16
             "$<TARGET_FILE:lwip_fairness_harness>"
     DEPENDS lwip_data_harness lwip_fairness_harness
