@@ -197,20 +197,10 @@ int main(void)
             int est = c && c->state == NS_ESTABLISHED;
             /* upload */
             if (est && sent[i] < PER_CONN) {
-                struct iovec iov[4];
-                int nv = ns_send_reservev(&g_ns, g_conns[i], iov, 4);
-                if (nv > 0) {
-                    size_t took = 0, want = PER_CONN - sent[i];
-                    for (int k = 0; k < nv && took < want; k++) {
-                        size_t take = want - took < iov[k].iov_len
-                                          ? want - took : iov[k].iov_len;
-                        memcpy(iov[k].iov_base,
-                               pattern + ((sent[i] + took) % PER_CONN), take);
-                        ns_send_commit(&g_ns, g_conns[i], take);
-                        took += take;
-                    }
-                    sent[i] += took;
-                }
+                size_t want = PER_CONN - sent[i];
+                if (want > 4 * 1460u)
+                    want = 4 * 1460u;
+                sent[i] += ns_send(&g_ns, g_conns[i], pattern + sent[i], want);
             }
             /* drain rxq */
             if (c)

@@ -47,10 +47,6 @@
  * drift silently between the two TUs). */
 
 #define LOCAL_WRITE_LIMIT   262144
-#define LOCAL_IOV_MAX       45     /* zero-copy readv feed: reserve slots
-                                    * (== NS_SCRATCH_SLOTS, lwip_bridge.c;
-                                    * the iov array must hold every slot
-                                    * ns_send_reservev can return) */
 #define HANDSHAKE_TIMEOUT_MS 30000u /* ms: greeting/request/resolve/connect */
 #define HANDSHAKE_INPUT_MAX (64 * 1024) /* handshake-phase input cap */
 #define IWAN_RESOLV_INPUT_CAP (1024 * 1024) /* ST_RESOLVING input cap (M1):
@@ -1141,7 +1137,7 @@ static bool flow_conn_dead(const Flow *f)
  * in that state wakes only with POLLIN/POLLOUT; the events=0 control
  * returns 0), and only a pure POLLHUP (no POLLERR) appears once BOTH sides
  * have fully closed. ERR therefore means the client is gone (RST / hard
- * error): nothing more will ever be read (readv/recv would return
+ * error): nothing more will ever be read (recv would return
  * -1/ECONNRESET) and nothing more can be delivered (writes fail
  * EPIPE/ECONNRESET).
  *
@@ -1150,7 +1146,7 @@ static bool flow_conn_dead(const Flow *f)
  * caller-side branch clears the undeliverable output first), so no queued
  * data is dropped by the transition itself.
  *
- * The transition mirrors the readv-EOF / readv-hard-error paths below
+ * The transition mirrors the recv-EOF / recv-hard-error paths below
  * (local_eof, ns_close for a graceful tunnel half-close so the remote side
  * still gets its FIN, ST_CLOSING), then closes the local fd and sets
  * f->fd = -1. That fd close is the actual R55-SK-1 fix: wait_events' flow
@@ -1178,6 +1174,10 @@ void flow_kill_dead_client(Flow *f)
 #endif /* defined(__linux__) */
 
 void service_local_inputs(Flow *fs) {
+    /* The event loop serves these sockets serially. tcp_write(COPY)
+     * takes ownership of a copy before the next flow reuses this buffer. */
+    static uint8_t upload[NS_SEND_BATCH];
+
     /* R4-09-F1: detach every flow from a dead netstack connection before
      * any handshake this round can allocate the freed slot (conn_slot_alloc
      * reuses pcb==NULL slots; a stale ns_idx would make this flow read or
@@ -1202,55 +1202,15 @@ void service_local_inputs(Flow *fs) {
         if (f->ns_idx >= 0 && f->state != ST_GREETING &&
             f->state != ST_REQUEST && f->state != ST_RESOLVING &&
             f->input.len > 0) {
-            /* spill leftover input into the stack's pending segment
-             * slots. Also during ST_CONNECTING (SYN_SENT): a slow
-             * tunnel connect (DNS + SYN over the mobile line) lets the
-             * client pile up body bytes in input while the handshake
-             * parser waits; the netstack accepts payload from SYN_SENT
-             * on, so feed it instead of letting HANDSHAKE_INPUT_MAX
-             * kill the upload. Fill up to LOCAL_IOV_MAX slots per
-             * round (a one-slot spill drained 64KB in ~45 rounds,
-             * collapsing buffered uploads to MSS/RTT). */
-            for (;;) {
-                struct iovec iov[LOCAL_IOV_MAX];
-                int nv = ns_send_reservev(&g_ns, f->ns_idx, iov,
-                                          LOCAL_IOV_MAX);
-                if (nv == 0) {
-                    f->rx_paused = true;   /* ring full: stop POLLIN */
+            /* Pipelined bytes, including during SYN_SENT, and any tail
+             * already read from the socket go first. No staging copy. */
+            while (f->input.len > 0) {
+                size_t used = ns_send(&g_ns, f->ns_idx, f->input.data,
+                                      f->input.len);
+                if (used == 0)
                     break;
-                }
-                size_t used = 0;
-                int k;
-                for (k = 0; k < nv && used < f->input.len; k++) {
-                    size_t take = f->input.len - used < iov[k].iov_len
-                                      ? f->input.len - used
-                                      : iov[k].iov_len;
-                    memcpy(iov[k].iov_base, f->input.data + used, take);
-                    /* R4-09-F2: ns_send_commit returns what tcp_write
-                     * actually accepted; it can be 0/short on ERR_MEM
-                     * (pbuf / MEMP_TCP_SEG pool exhaustion, independent
-                     * of snd_buf). Only count what lwIP took — anything
-                     * else must stay in f->input for a later retry. */
-                    int w = ns_send_commit(&g_ns, f->ns_idx, take);
-                    if (w <= 0)
-                        break;   /* nothing accepted: keep take in input */
-                    /* R37 R1-A-3: uplink consumption is progress too. The
-                     * no-progress watchdog used to key on downlink drains
-                     * only, so a healthy long upload on a half-closed
-                     * (CLOSE_WAIT) connection was force-killed after 30s
-                     * while every byte was still being ACKed. */
-                    f->last_progress_ms = now_ms();
-                    used += (size_t)w;
-                    if ((size_t)w < take)
-                        break;   /* partial commit: keep the remainder */
-                    if (take < iov[k].iov_len)
-                        break;   /* input exhausted mid-slot */
-                }
+                f->last_progress_ms = now_ms();
                 buf_consume(&f->input, used);
-                if (f->input.len == 0)
-                    break;
-                if (k < nv)
-                    break;   /* partial slot: reserve again next round */
             }
             if (f->input.len > 0) {
                 f->rx_paused = true;   /* ring full: stop polling POLLIN */
@@ -1259,14 +1219,9 @@ void service_local_inputs(Flow *fs) {
         }
 
         if (f->ns_idx >= 0 && f->state == ST_ESTABLISHED) {
-            /* zero-copy feed: one readv() fills up to 4 pending segment
-             * slots (reserve never commits, so the slot pointers stay
-             * stable across the batch) */
             for (;;) {
-                struct iovec iov[LOCAL_IOV_MAX];
-                int nv = ns_send_reservev(&g_ns, f->ns_idx, iov,
-                                          LOCAL_IOV_MAX);
-                if (nv == 0) {
+                size_t room = ns_send_room(&g_ns, f->ns_idx);
+                if (room == 0) {
                     /* backpressure: ring/window full. Dump the conn
                      * state at most once per second per flow so a stuck
                      * upload is diagnosable without flooding an upload
@@ -1281,90 +1236,23 @@ void service_local_inputs(Flow *fs) {
                                             * the next tick frees room */
                     break;       /* stack full: backpressure */
                 }
-                ssize_t r2 = port_readv(f->fd, iov, nv);
-                /* R37 R3-L5 / R5-WG-B: EINTR is a retry, not a dead client.
-                 * It is caught by the EAGAIN arm of the chain below, not by
-                 * the hard-error arm: nothing was read and ns_send_commit was
-                 * never called, so this batch's reservation is simply dropped
-                 * and the next event-loop round reads again (rx_paused stays
-                 * false, so POLLIN is still registered). ns_close/ns_abort
-                 * here would RST the client and discard f->output. This guard
-                 * therefore only logs genuinely fatal errno values. */
-                if (r2 < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
-                    errno != EINTR) {
-                    log_debug("[flow %lu] readv fd=%d nv=%d err=%s "
-                              "iov0=%p/%llu",
-                              (unsigned long)f->id, f->fd, nv,
-                              strerror(errno), iov[0].iov_base,
-                              (unsigned long long)iov[0].iov_len);
-                }
+                ssize_t r2 = port_recv(f->fd, upload, room, 0);
                 if (r2 > 0) {
-                    size_t left = (size_t)r2;
-                    for (int k = 0; k < nv && left > 0; k++) {
-                        size_t take = left < iov[k].iov_len ? left
-                                                             : iov[k].iov_len;
-                        /* R4-09-F2: only count bytes lwIP actually
-                         * accepted (ns_send_commit can return 0/short on
-                         * ERR_MEM, independent of snd_buf). */
-                        int w = ns_send_commit(&g_ns, f->ns_idx, take);
-                        if (w > 0) {
-                            left -= (size_t)w;
-                            /* R37 R1-A-3: same as the spill path above —
-                             * bytes accepted by the stack are uplink
-                             * progress for the no-progress watchdog. */
-                            f->last_progress_ms = now_ms();
-                        }
-                        if (w < (int)take)
-                            break;
-                    }
-                    if (left > 0) {
-                        /* R4-09-F2: readv already pulled these bytes out
-                         * of the client socket's kernel buffer, but lwIP
-                         * did not accept them — copy the uncommitted tail
-                         * (contiguous in the netstack scratch) back into
-                         * f->input so the spill path retries next tick
-                         * instead of silently dropping the upload. */
-                        TcpConn *dc = ns_conn(&g_ns, f->ns_idx);
-                        if (dc) {
-                            size_t tail = (size_t)r2 - left;
-                            buf_put(&f->input, dc->scratch + tail, left);
-                        } else {
-                            /* R54-WG4-4 (C4): DEAD-ZONE DEFENSE — if the
-                             * netstack connection were already gone, the
-                             * tail cannot be re-linked (dc->scratch is its
-                             * only copy) and these `left` bytes would be
-                             * silently dropped. Under today's single-
-                             * threaded event loop this branch is
-                             * UNREACHABLE: ns_conn() only returns NULL for
-                             * ns_idx < 0 / out of range (lwip_bridge.c),
-                             * the guard above guarantees ns_idx >= 0, and
-                             * nothing in the readv/ns_send_commit window
-                             * detaches the flow; bridge_err() requires an
-                             * lwIP callback entry that cannot interleave
-                             * here. It is kept as armed dead code: a future
-                             * multithreaded rewrite that can race bridge_err
-                             * into this window MUST preserve the tail before
-                             * touching anything — log_debug is the tripwire
-                             * so the loss is never silent. rx_paused stays
-                             * set (harmless: service_local_inputs clears it
-                             * at the top of every round). */
-                            if (debug_enabled())
-                                log_debug("[flow %lu] ns_conn() NULL: "
-                                          "dropping %llu uncommitted readv "
-                                          "tail bytes (dead-zone defense)",
-                                          (unsigned long)f->id,
-                                          (unsigned long long)left);
-                        }
+                    size_t n = (size_t)r2;
+                    size_t used = ns_send(&g_ns, f->ns_idx, upload, n);
+                    if (used)
+                        f->last_progress_ms = now_ms();
+                    if (used < n) {
+                        /* recv already removed the tail from the socket.
+                         * Preserve it in order and retry before reading
+                         * this flow again (e.g. lwIP ran out of pbufs). */
+                        buf_put(&f->input, upload + used, n - used);
                         f->rx_paused = true;
-                        /* stop this round's readv loop: further batches
-                         * would place newer bytes after the preserved tail
-                         * in f->input and break stream ordering; the spill
-                         * path retries the tail on a later round */
                         break;
                     }
                 } else if (r2 == 0) {
 #ifndef _WIN32
-                    /* diagnostic: why did readv return EOF while the app
+                    /* diagnostic: why did recv return EOF while the app
                      * is still connected? dump fd state. fstat on a
                      * socket is POSIX-only; this block is debug-only. */
                     if (dbg_env("IWAN_FLOWDBG")) {
@@ -1372,7 +1260,7 @@ void service_local_inputs(Flow *fs) {
                         int soerr = 0;
                         socklen_t sl = sizeof soerr;
                         fprintf(stderr,
-                                "FLOWDBG: readv EOF fd=%d fstat=%d "
+                                "FLOWDBG: recv EOF fd=%d fstat=%d "
                                 "mode=%o soerr=", f->fd,
                                 fstat(f->fd, &st), st.st_mode);
                         if (port_getsockopt(f->fd, SOL_SOCKET, SO_ERROR,
@@ -1384,15 +1272,14 @@ void service_local_inputs(Flow *fs) {
                     }
 #endif
                     f->local_eof = true;
-                    flowdbg(f, "readv EOF -> ns_close");
+                    flowdbg(f, "recv EOF -> ns_close");
                     ns_close(&g_ns, f->ns_idx);
                     set_flow_state(f, ST_CLOSING);
                     break;
                 } else if (errno == EAGAIN || errno == EWOULDBLOCK ||
                            errno == EINTR) {
                     break;             /* drained for now — EINTR retried
-                                        * next round: nothing was read and no
-                                        * reserved slot was committed */
+                                        * next round: nothing was read */
                 } else {
                     /* hard read error (ECONNRESET when the local app
                      * RSTs, e.g. a cancelled browser tab): treat it as
@@ -1420,7 +1307,7 @@ void service_local_inputs(Flow *fs) {
                      * unconditional ERR/HUP wake and calling
                      * flow_kill_dead_client() to close the dead fd, so
                      * it leaves the poll set entirely. */
-                    flowdbg(f, "readv err -> ns_close");
+                    flowdbg(f, "recv err -> ns_close");
                     f->local_eof = true;
                     ns_close(&g_ns, f->ns_idx);
                     set_flow_state(f, ST_CLOSING);
@@ -1798,7 +1685,7 @@ void reap_flows(void) {
                       * used to be here.
                       * R2-L1: that requirement is exactly what removed the
                       * 30s upper bound. With rxq and output empty and the
-                      * peer no longer ACKing, ns_send_commit stops accepting
+                      * peer no longer ACKing, ns_send stops accepting
                       * bytes (no refresh), f->input stays non-empty (so the
                       * CLOSE_WAIT shortcut in service_local_outputs never
                       * closes it) and rxq/output stay empty (so the old

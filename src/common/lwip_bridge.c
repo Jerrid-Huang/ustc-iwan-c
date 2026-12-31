@@ -50,12 +50,6 @@
  * abort") cannot leave the slot hostage to a dead peer. */
 #define NS_LAST_ACK_TIMEOUT 30000u
 #define NS_MSS             1460u
-/* B2: zero-copy readv slots per upload round (scratch size); LOCAL_IOV_MAX
- * in socks_flow.c must stay in sync with this (its iov array must hold
- * every slot reservev can return). 45 slots ~64KB: one readv() covers a
- * full 64KB kernel read instead of ~5.8KB, cutting the readv+tcp_write
- * round count per 256KB upload from ~45 to ~4. */
-#define NS_SCRATCH_SLOTS   45
 #define NS_TICK_MAX_MS     10000
 #define NS_POLL_DEAD_MS    1000u           /* poll stopped => pcb in TIME_WAIT
                                              * or freed; safe to reclaim */
@@ -184,7 +178,6 @@ static void conn_slot_clear(TcpConn *c)
     c->reap_pending = 0;
     c->last_poll_ms = 0;
     c->rxq_unrecved = 0;
-    c->scratch_commit = 0;
 }
 
 /* call tcp_recved() for the bytes the socks layer drained from rxq since the
@@ -857,7 +850,7 @@ fail:
      * silently freed ANOTHER slot's TIME_WAIT pcb (tcp_alloc ->
      * tcp_kill_timewait) even though this connect then failed at
      * tcp_bind/tcp_connect. Without this sweep that slot keeps a dangling
-     * c->pcb for the rest of the round, and ns_send_reservev/ns_send_commit
+     * c->pcb for the rest of the round, and ns_send_room/ns_send
      * would read or write the freed (or already recycled) memp element.
      * Run it AFTER tcp_abort so lwIP's lists and the memp pool are final:
      * tcp_abort frees this attempt's pcb and the sweep skips pcb==NULL
@@ -924,65 +917,38 @@ void ns_dump_conn(const Netstack *ns, int idx)
             ns->q_used[idx]);
 }
 
-int ns_send_reservev(Netstack *ns, int idx, struct iovec *iov, int maxn)
+size_t ns_send_room(const Netstack *ns, int idx)
 {
     if (idx < 0 || idx >= NS_MAX_CONN)
         return 0;
-    TcpConn *c = &ns->conns[idx];
-    if (c->pcb == NULL)
+    const TcpConn *c = &ns->conns[idx];
+    if (c->pcb == NULL || c->state == NS_CLOSED || c->state == NS_FIN_WAIT)
         return 0;
-    if (c->state == NS_CLOSED || c->state == NS_FIN_WAIT)
-        return 0;
-    /* backpressure: cap the reserved space at the current snd_buf so that
-     * every ns_send_commit's tcp_write is guaranteed to succeed — otherwise
-     * the readv bytes beyond snd_buf would be silently lost. */
-    size_t avail = c->pcb->snd_buf;
-    if (avail < NS_MSS)
-        return 0;
-
-    if (maxn > NS_SCRATCH_SLOTS)
-        maxn = NS_SCRATCH_SLOTS;
-    c->scratch_commit = 0;
-    int n = 0;
-    for (int k = 0; k < maxn && avail >= NS_MSS; k++) {
-        iov[k].iov_base = c->scratch + (size_t)k * NS_MSS;
-        iov[k].iov_len = NS_MSS;
-        avail -= NS_MSS;
-        n++;
-    }
-    return n;
+    /* Match the former MSS-vector reservation, including its low-water mark. */
+    size_t room = c->pcb->snd_buf;
+    return room >= NS_SEND_BATCH ? NS_SEND_BATCH : room - room % NS_MSS;
 }
 
-int ns_send_commit(Netstack *ns, int idx, size_t n)
+size_t ns_send(Netstack *ns, int idx, const uint8_t *data, size_t len)
 {
-    if (idx < 0 || idx >= NS_MAX_CONN)
+    size_t room = ns_send_room(ns, idx);
+    if (len > room)
+        len = room;
+    if (len == 0)
         return 0;
-    TcpConn *c = &ns->conns[idx];
-    if (c->pcb == NULL)
-        return 0;
-    if (n == 0)
-        return 0;
-    if (c->scratch_commit + n > sizeof c->scratch)
-        n = sizeof c->scratch - c->scratch_commit;
-
-    /* write in MSS-sized chunks (tcp_write len is u16_t; also keeps each
-     * segment <= MSS so lwIP does not need to split) */
-    size_t off = c->scratch_commit;
-    size_t left = n;
-    int written = 0;
-    while (left > 0) {
-        size_t chunk = left > NS_MSS ? NS_MSS : left;
-        if (tcp_write(c->pcb, c->scratch + off, (u16_t)chunk,
-                      TCP_WRITE_FLAG_COPY) != ERR_OK)
+    struct tcp_pcb *pcb = ns->conns[idx].pcb;
+    /* snd_buf does not reserve segments or pbufs. A partial write MUST
+     * return only the accepted prefix, even when there was room in bytes. */
+    size_t written = 0;
+    while (written < len) {
+        size_t left = len - written;
+        u16_t chunk = (u16_t)(left < NS_MSS ? left : NS_MSS);
+        if (tcp_write(pcb, data + written, chunk, TCP_WRITE_FLAG_COPY) != ERR_OK)
             break;
-        off += chunk;
-        left -= chunk;
-        written += (int)chunk;
+        written += chunk;
     }
-    c->scratch_commit += (size_t)written;
-    /* push what we accepted (tcp_output is cheap when nothing is queued) */
-    if (written > 0)
-        tcp_output(c->pcb);
+    if (written)
+        tcp_output(pcb);
     return written;
 }
 

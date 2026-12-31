@@ -6,7 +6,7 @@
  * established). This harness exercises the real data plane: a minimal
  * in-process "fake TCP peer" terminates the bridge's connection and echoes
  * every uploaded segment back, while the bridge uploads a known pattern via
- * ns_send_reservev/ns_send_commit (the exact readv path socks_flow.c uses)
+ * ns_send (the same copy/short-write path socks_flow.c uses)
  * and drains ns_conn(idx)->rxq to verify the echo byte-for-byte.
  *
  * Inner topology: client 198.18.0.2 -> peer 198.18.0.1:12345, plaintext
@@ -362,21 +362,13 @@ int main(void)
         TcpConn *c = ns_conn(&g_ns, g_conn);
         int established = c && c->state == NS_ESTABLISHED;
 
-        /* 2. upload the pattern in reservev+commit chunks (the readv path) */
+        /* 2. Keep the original four-MSS fixture workload, but only count
+         * what tcp_write actually accepted. */
         if (established && !upload_done) {
-            struct iovec iov[4];
-            int nv = ns_send_reservev(&g_ns, g_conn, iov, 4);
-            if (nv > 0) {
-                size_t took = 0, want = g_total - sent;
-                for (int k = 0; k < nv && took < want; k++) {
-                    size_t take = want - took < iov[k].iov_len
-                                      ? want - took : iov[k].iov_len;
-                    memcpy(iov[k].iov_base, pattern + sent + took, take);
-                    ns_send_commit(&g_ns, g_conn, take);
-                    took += take;
-                }
-                sent += took;
-            }
+            size_t want = g_total - sent;
+            if (want > 4 * 1460u)
+                want = 4 * 1460u;
+            sent += ns_send(&g_ns, g_conn, pattern + sent, want);
             if (sent >= g_total)
                 upload_done = 1;
         }
