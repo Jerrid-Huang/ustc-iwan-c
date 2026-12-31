@@ -568,7 +568,11 @@ if(BUILD_TESTING)
     COMMAND "$<TARGET_FILE:lwip_data_harness>" --socket
     COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1
             "$<TARGET_FILE:lwip_data_harness>" --socket
-    COMMAND "$<TARGET_FILE:lwip_fairness_harness>"
+    COMMAND "$<TARGET_FILE:lwip_data_harness>" --lifetime
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1
+            "$<TARGET_FILE:lwip_data_harness>" --lifetime
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_CONNS=16
+            "$<TARGET_FILE:lwip_fairness_harness>"
     DEPENDS lwip_data_harness lwip_fairness_harness
     USES_TERMINAL VERBATIM)
   # R47-FIXA-I1: relay RFC1929 auth-loop regression harness. Drives the REAL

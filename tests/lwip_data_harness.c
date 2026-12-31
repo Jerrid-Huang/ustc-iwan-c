@@ -23,6 +23,7 @@
 #include "protocol.h"
 #include "socks_internal.h"
 #include "util.h"
+#include "lwip/tcp.h"
 
 #define CLIENT_IP   0xC6120002u   /* 198.18.0.2 */
 #define SERVER_IP   0xC6120001u   /* 198.18.0.1 */
@@ -405,11 +406,73 @@ out:
     return rc;
 }
 
+/* TIME_WAIT pcbs do not invoke bridge_err when lwIP frees them. Exercise
+ * a stale reference when the pool entry is freed and then immediately
+ * allocated for another slot, plus synchronous callback reclamation. */
+#define LIFETIME_CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL PCB lifetime: %s\n", #cond); \
+        return 1; \
+    } \
+} while (0)
+
+static int check_lifetime(void)
+{
+    TcpConn *old = ns_conn(&g_ns, g_conn);
+    LIFETIME_CHECK(old && old->pcb && old->pcb->state == TIME_WAIT);
+    ns_flow_ref(g_conn);
+    uintptr_t previous = (uintptr_t)old->pcb;
+    tcp_abort(old->pcb);    /* TIME_WAIT: silently freed, no err callback */
+    LIFETIME_CHECK(old->pcb);
+    int next = ns_connect(&g_ns, CLIENT_PORT + 1u, SERVER_IP, SERVER_PORT);
+    TcpConn *c = ns_conn(&g_ns, next);
+    LIFETIME_CHECK(c && c->pcb && next != g_conn && old->pcb == NULL);
+    /* Fixed-size pools normally recycle this address. Independently
+     * exercise alias rejection on allocators that returned another one. */
+    if (previous != (uintptr_t)c->pcb) {
+        old->pcb = c->pcb;
+        ns_tick(&g_ns, now_ms());
+        LIFETIME_CHECK(old->pcb == NULL && c->pcb != NULL);
+    }
+    printf("silent TIME_WAIT release: pool address %s, stale slot cleared\n",
+           previous == (uintptr_t)c->pcb ? "reused" : "changed");
+
+    /* Also test the membership half of the predicate independent of
+     * identity: tcp_new() without bind/connect produces an unlisted
+     * pcb, a stand-in for unrecycled pool storage with an old arg. */
+    struct tcp_pcb *unlisted = tcp_new();
+    LIFETIME_CHECK(unlisted);
+    tcp_arg(unlisted, old);
+    old->pcb = unlisted;
+    ns_tick(&g_ns, now_ms());
+    LIFETIME_CHECK(old->pcb == NULL && tcp_close(unlisted) == ERR_OK);
+
+    /* On an active pcb the err callback runs synchronously. Its slot
+     * must remain protected until one tick and any flow unref. */
+    ns_flow_ref(next);
+    tcp_abort(c->pcb);
+    LIFETIME_CHECK(c->pcb == NULL && c->reap_pending);
+    int third = ns_connect(&g_ns, CLIENT_PORT + 2u, SERVER_IP, SERVER_PORT);
+    LIFETIME_CHECK(third >= 0 && third != g_conn && third != next);
+    ns_tick(&g_ns, now_ms());
+    ns_flow_unref(g_conn);
+    ns_flow_unref(next);
+    int reused = ns_connect(&g_ns, CLIENT_PORT + 3u, SERVER_IP, SERVER_PORT);
+    TcpConn *r = ns_conn(&g_ns, reused);
+    LIFETIME_CHECK(reused == g_conn && r && r->pcb &&
+                   r->pcb->callback_arg == r);
+    ns_abort(&g_ns, third);
+    ns_abort(&g_ns, reused);
+    puts("PASS: callback, reference, and next-round slot reuse");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     bool socket_case = argc == 2 && strcmp(argv[1], "--socket") == 0;
-    if (argc != 1 && !socket_case) {
-        fprintf(stderr, "usage: %s [--socket]\n", argv[0]);
+    bool lifetime = argc == 2 && strcmp(argv[1], "--lifetime") == 0;
+    if (argc != 1 && !socket_case && !lifetime) {
+        fprintf(stderr, "usage: %s [--socket|--lifetime]\n", argv[0]);
         return 2;
     }
     g_reorder = getenv("IWAN_TEST_REORDER") != NULL;
@@ -439,6 +502,10 @@ int main(int argc, char **argv)
         }
     }
 
+    if (lifetime) {
+        g_total = PATTERN_LEN;
+        g_bench = 0;
+    }
     if (socket_case) {
         if (!g_bench)
             g_total = 2u * 1024u * 1024u + 173u;
@@ -485,6 +552,8 @@ int main(int argc, char **argv)
         return rc;
     }
 
+    if (lifetime)
+        ns_flow_ref(g_conn);
     size_t sent = 0, received = 0;
     int upload_done = 0, fin_sent = 0;
     uint64_t t0 = now_ms();
@@ -576,5 +645,5 @@ int main(int argc, char **argv)
         printf("PASS: echoed %llu bytes\n", (unsigned long long)received);
     }
     free(pattern);
-    return 0;
+    return lifetime ? check_lifetime() : 0;
 }
