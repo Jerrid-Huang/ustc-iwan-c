@@ -154,6 +154,7 @@ IwanNtTransportReceiveChunk(
     view.Offset = Offset;
     view.Length = Length;
     view.Reference = Reference;
+    view.Datagram = &slot->Datagram;
     view.Taken = FALSE;
 
     /*

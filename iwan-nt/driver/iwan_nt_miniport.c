@@ -110,6 +110,7 @@ typedef struct _IWAN_NT_MINIPORT_RX_SLOT {
      * the receive callback ends.
      */
     void *Reference;
+    PIWAN_NT_WSK_DATAGRAM Datagram;
     volatile LONG InUse;
 } IWAN_NT_MINIPORT_RX_SLOT;
 
@@ -1162,9 +1163,12 @@ IwanNtMiniportFlushInner(
              * would otherwise wait forever.
              */
             if (slot->Reference != NULL) {
-                IwanNtWskDatagramReleaseReceive(&adapter->Transport.Datagram,
-                                                slot->Reference);
+                if (slot->Datagram != NULL) {
+                    IwanNtWskDatagramReleaseReceive(slot->Datagram,
+                                                    slot->Reference);
+                }
                 slot->Reference = NULL;
+                slot->Datagram = NULL;
             }
             InterlockedExchange(&slot->InUse, 0);
             if (InterlockedDecrement(&adapter->RxInFlight) == 0) {
@@ -1276,6 +1280,7 @@ IwanNtMiniportIndicateInner(
             (ULONG)(view->Offset + IWAN_NT_FRAME_HDR_LEN);
         NET_BUFFER_DATA_LENGTH(nb) = (ULONG)Length;
         slot->Reference = view->Reference;
+        slot->Datagram = view->Datagram;
         view->Taken = TRUE;
         InterlockedIncrement(&adapter->RxZeroCopy);
     } else {
@@ -1286,6 +1291,7 @@ IwanNtMiniportIndicateInner(
         NET_BUFFER_DATA_OFFSET(nb) = 0;
         NET_BUFFER_DATA_LENGTH(nb) = (ULONG)Length;
         slot->Reference = NULL;
+        slot->Datagram = NULL;
         InterlockedIncrement(&adapter->RxCopied);
     }
 
@@ -1703,9 +1709,11 @@ IwanNtMiniportReturnNetBufferLists(
              * safe to release now that the stack is done reading it. This runs at
              * DISPATCH_LEVEL, which WskRelease allows.
              */
-            IwanNtWskDatagramReleaseReceive(&adapter->Transport.Datagram,
-                                            slot->Reference);
+            if (slot->Datagram != NULL) {
+                IwanNtWskDatagramReleaseReceive(slot->Datagram, slot->Reference);
+            }
             slot->Reference = NULL;
+            slot->Datagram = NULL;
         }
         InterlockedExchange(&slot->InUse, 0);
         if (InterlockedDecrement(&adapter->RxInFlight) == 0) {

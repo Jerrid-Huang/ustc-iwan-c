@@ -73,6 +73,7 @@ typedef struct _IWAN_NT_RECEIVE_VIEW {
     SIZE_T Offset;      /* byte offset inside the MDL chain where the frame starts */
     SIZE_T Length;      /* datagram length in bytes, header included */
     void *Reference;    /* exactly what IwanNtWskDatagramReleaseReceive expects */
+    PIWAN_NT_WSK_DATAGRAM Datagram; /* route socket that owns Reference */
     BOOLEAN Taken;      /* set by the sink when it kept the buffer */
 } IWAN_NT_RECEIVE_VIEW, *PIWAN_NT_RECEIVE_VIEW;
 
