@@ -1203,19 +1203,24 @@ void service_local_inputs(Flow *fs) {
         if (!f->active || f->local_eof)
             continue;
         /* every tick/event re-attempts the feed; if the ring is still
-         * full the reserve below re-pauses for another cycle */
+         * full the room check below re-pauses for another cycle */
         f->rx_paused = false;
         if (f->ns_idx >= 0 && f->state != ST_GREETING &&
             f->state != ST_REQUEST && f->state != ST_RESOLVING &&
             f->input.len > 0) {
             /* Pipelined bytes, including during SYN_SENT, and any tail
              * already read from the socket go first. No staging copy. */
-            while (f->input.len > 0) {
-                size_t used = ns_send(&g_ns, f->ns_idx, f->input.data,
-                                      f->input.len);
-                if (used == 0)
+            size_t used = 0;
+            while (used < f->input.len) {
+                size_t n = ns_send(&g_ns, f->ns_idx, f->input.data + used,
+                                   f->input.len - used);
+                if (n == 0)
                     break;
+                used += n;
+            }
+            if (used > 0) {
                 f->last_progress_ms = now_ms();
+                /* Compact a pipelined backlog once, not once per batch. */
                 buf_consume(&f->input, used);
             }
             if (f->input.len > 0) {
