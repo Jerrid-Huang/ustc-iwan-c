@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "common.h"
+#include "protocol.h"
 
 enum scenario {
     RENEW, OLD_RECOVERS, STOP_BACKOFF, TRANSIENT, LEGACY,
@@ -21,10 +22,42 @@ struct test_case {
     atomic_bool done, thread_error;
     uint64_t attempt_at[2];
     uint64_t stopped_at;
-    unsigned hard_sends, transient_sends, old_sends, new_sends, recv_faults;
+    unsigned hard_sends, transient_sends, old_sends, new_sends, fresh_sends, recv_faults;
 };
 static struct test_case *running;
 static void stop_test(void);
+
+/* Distinguish the post-renewal request from a SYN re-emitted for the
+ * original flow while the carrier is rebuilt. All packets here are our
+ * own unencrypted IPv4 loopback test traffic. */
+enum { INITIAL_PORT = 12345, RENEW_PORT = 12346 };
+
+static bool is_fresh_syn(const struct iovec *iov)
+{
+    static const uint8_t outer[] = {PT_DATA, 0, 0, 22, 0, 0, 0, 222};
+    static const uint8_t src[] = {198, 18, 1, 2};
+    const uint8_t *p = iov->iov_base;
+    size_t len = iov->iov_len;
+    if (len < IWAN_HDR_LEN + 40 || memcmp(p, outer, sizeof outer) != 0)
+        return false;
+    const uint8_t *ip = p + IWAN_HDR_LEN;
+    size_t ihl = (size_t)(ip[0] & 0x0f) * 4;
+    if ((ip[0] >> 4) != 4 || ip[9] != 6 || ihl < 20 ||
+        ihl + 20 > len - IWAN_HDR_LEN || memcmp(ip + 12, src, sizeof src) != 0)
+        return false;
+    const uint8_t *tcp = ip + ihl;
+    return ((unsigned)tcp[2] << 8 | tcp[3]) == RENEW_PORT &&
+           (tcp[13] & 0x12) == 0x02;  /* SYN, not SYN-ACK */
+}
+
+static void stop_after_new_send(struct test_case *t)
+{
+    /* The old flow can send immediately after a rebuild: stopping there
+     * used to race the helper thread's fresh connect against teardown.
+     * Require the actual new local request on the replacement carrier. */
+    if (t->mode != RENEW || t->fresh_sends > 0)
+        stop_test();
+}
 
 static void maybe_stop_during_send(struct test_case *t)
 {
@@ -60,7 +93,13 @@ static int inject_sendmmsg(int fd, struct mmsghdr *msgs, unsigned vlen, int flag
             if (t->mode != STOP_DURING_RECV) stop_test();
         } else if (fd == t->replacement) {
             t->new_sends += (unsigned)n;
-            stop_test();
+            /* sendmmsg reports complete datagrams; the macOS emulation
+             * need not fill msg_len. Each fixture packet is one iovec. */
+            for (int i = 0; i < n; ++i)
+                if (msgs[i].msg_hdr.msg_iovlen == 1 &&
+                    is_fresh_syn(msgs[i].msg_hdr.msg_iov))
+                    ++t->fresh_sends;
+            stop_after_new_send(t);
         }
     }
     return n;
@@ -85,7 +124,18 @@ static ssize_t observe_sendmsg(int fd, const struct msghdr *msg, int flags)
             if (t->mode != STOP_DURING_RECV) stop_test();
         } else if (fd == t->replacement) {
             ++t->new_sends;
-            stop_test();
+            /* GSO sends one complete packet per iovec. Inspect only
+             * iovecs wholly covered by the successful byte count. */
+            size_t remain = (size_t)n;
+            for (size_t i = 0; i < (size_t)msg->msg_iovlen; ++i) {
+                const struct iovec *v = &msg->msg_iov[i];
+                if (v->iov_len > remain)
+                    break;
+                if (is_fresh_syn(v))
+                    ++t->fresh_sends;
+                remain -= v->iov_len;
+            }
+            stop_after_new_send(t);
         }
     }
     return n;
@@ -161,7 +211,7 @@ static int reauth(void *opaque, SocksConfig *cfg, int *outfd)
     return -1;
 }
 
-static int connect_and_request(struct test_case *t)
+static int connect_and_request(struct test_case *t, uint16_t target_port)
 {
     int fd = -1;
     uint64_t deadline = now_ms() + 5000;
@@ -178,7 +228,8 @@ static int connect_and_request(struct test_case *t)
     } while (!atomic_load(&t->done) && now_ms() < deadline);
     /* Greeting plus pipelined CONNECT to the synthetic inner address.
      * The real listener parses this and generates the outgoing SYN. */
-    static const uint8_t handshake[] = {5,1,0, 5,1,0,1,198,18,0,1,0x30,0x39};
+    const uint8_t handshake[] = {5,1,0, 5,1,0,1,198,18,0,1,
+                                 (uint8_t)(target_port >> 8), (uint8_t)target_port};
     size_t sent = 0;
     while (connected && sent < sizeof handshake) {
         ssize_t n = port_send(fd, handshake + sent, sizeof handshake - sent, 0);
@@ -194,7 +245,7 @@ static int connect_and_request(struct test_case *t)
 static void *local_client(void *opaque)
 {
     struct test_case *t = opaque;
-    int fd = connect_and_request(t);
+    int fd = connect_and_request(t, INITIAL_PORT);
     if (fd < 0) {
         atomic_store(&t->thread_error, true);
         stop_test();
@@ -215,7 +266,7 @@ static void *local_client(void *opaque)
              * request through the SAME listener after tunnel recovery. */
             retried = true;
             port_close(fd);
-            fd = connect_and_request(t);
+            fd = connect_and_request(t, RENEW_PORT);
             if (fd < 0) {
                 atomic_store(&t->thread_error, true);
                 stop_test();
@@ -303,7 +354,7 @@ static bool run_case(enum scenario mode)
     case RENEW:
         ok = ok && result == 0 && attempts == 2 && gap >= SOCKS_KEEPALIVE_MS &&
              gap < 20000 && t.hard_sends > 1 && t.hard_sends <= 200 &&
-             t.new_sends > 0 && !socket_valid(t.replacement) &&
+             t.new_sends > 0 && t.fresh_sends > 0 && !socket_valid(t.replacement) &&
              cfg.reauth_at == 0 && !cfg.session_lost && cfg.ka_fail == 0 &&
              cfg.sid == 22 && cfg.inner_ip == 0xc6120102u;
         break;
@@ -341,9 +392,9 @@ static bool run_case(enum scenario mode)
         break;
     }
     printf("%s: scenario=%d attempts=%u gap_ms=%llu hard_sends=%u old_sends=%u "
-           "new_sends=%u stop_ms=%llu result=%d\n", ok ? "PASS" : "FAIL",
+           "new_sends=%u fresh_sends=%u stop_ms=%llu result=%d\n", ok ? "PASS" : "FAIL",
            (int)mode, attempts, (unsigned long long)gap, t.hard_sends, t.old_sends,
-           t.new_sends, (unsigned long long)stop_ms, result);
+           t.new_sends, t.fresh_sends, (unsigned long long)stop_ms, result);
 cleanup:
     if (reserve >= 0) port_close(reserve);
     if (peer >= 0) port_close(peer);
