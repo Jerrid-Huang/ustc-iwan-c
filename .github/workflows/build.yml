@@ -214,15 +214,6 @@ jobs:
           IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1 ./bin/lwip_data_harness --socket
           ./bin/lwip_data_harness --lifetime
           IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --lifetime
-
-      - name: Blocked fast retransmit and following writes (ASan+UBSan)
-        run: |
-          ./bin/lwip_data_harness --retransmit-gap
-          IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --retransmit-gap
-          ./bin/lwip_data_harness --retransmit-adjacent
-          IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --retransmit-adjacent
-          IWAN_TEST_SEQ_WRAP=1 ./bin/lwip_data_harness --retransmit-gap
-          IWAN_TEST_IPV6=1 IWAN_TEST_SEQ_WRAP=1 ./bin/lwip_data_harness --retransmit-adjacent
           ./bin/lwip_data_harness --connect-reply
           IWAN_TEST_IPV6=1 IWAN_TEST_BANNER=1 ./bin/lwip_data_harness --connect-reply
           IWAN_TEST_HTTP=1 IWAN_TEST_BANNER=1 ./bin/lwip_data_harness --connect-reply
@@ -232,6 +223,15 @@ jobs:
           IWAN_TEST_IPV6=1 ./bin/lwip_data_harness
           IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1 ./bin/lwip_data_harness
           IWAN_TEST_IPV6=1 IWAN_TEST_DROP_ONCE=1 ./bin/lwip_data_harness
+
+      - name: Blocked fast retransmit and following writes (ASan+UBSan)
+        run: |
+          ./bin/lwip_data_harness --retransmit-gap
+          IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --retransmit-gap
+          ./bin/lwip_data_harness --retransmit-adjacent
+          IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --retransmit-adjacent
+          IWAN_TEST_SEQ_WRAP=1 ./bin/lwip_data_harness --retransmit-gap
+          IWAN_TEST_IPV6=1 IWAN_TEST_SEQ_WRAP=1 ./bin/lwip_data_harness --retransmit-adjacent
 
       # Root-free IPv6 SOCKS end-to-end: iwan-server --no-tun (TCP echo
       # mirror) + iwan-client socks; an IPv6 CONNECT must get a 22-byte
