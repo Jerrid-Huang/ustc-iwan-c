@@ -288,6 +288,11 @@ jobs:
           IWAN_TEST_CONNS=4 ./bin/lwip_fairness_harness
           IWAN_TEST_CONNS=16 ./bin/lwip_fairness_harness
 
+      - name: Prepared UDP carrier and half-close (ASan+UBSan)
+        run: |
+          ./bin/lwip_data_harness --vpn-socket
+          IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1 ./bin/lwip_data_harness --vpn-socket
+
       - name: Re-auth socket preparation and stack retry (ASan+UBSan)
         timeout-minutes: 2
         run: ./bin/socks_reauth_harness
@@ -697,6 +702,13 @@ jobs:
           IWAN_TEST_IPV6: '1'
           IWAN_TEST_REORDER: '1'
         run: .\lwip_data_harness.exe --socket
+      - name: Prepared UDP carrier with half-close (IPv4)
+        run: .\lwip_data_harness.exe --vpn-socket
+      - name: Prepared UDP carrier with reordered echo (IPv6)
+        env:
+          IWAN_TEST_IPV6: '1'
+          IWAN_TEST_REORDER: '1'
+        run: .\lwip_data_harness.exe --vpn-socket
       - name: Blocked fast retransmit (IPv4)
         run: .\lwip_data_harness.exe --retransmit-gap
       - name: Blocked fast retransmit (IPv6)

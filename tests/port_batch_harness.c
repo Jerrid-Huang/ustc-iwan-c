@@ -11,7 +11,7 @@
     fprintf(stderr, "FAIL: %s (line %d) errno=%d\n", #cond, __LINE__, errno); \
     goto cleanup; } } while (0)
 
-enum { VLEN = 32, DATA_LEN = 1388, REPS = 2000 };
+enum { VLEN = 64, DATA_LEN = 1388, REPS = 2000 };
 
 static void setup_rx(struct mmsghdr *m, struct iovec *v,
                      uint8_t data[VLEN][DATA_LEN], unsigned n)
@@ -27,11 +27,11 @@ static void setup_rx(struct mmsghdr *m, struct iovec *v,
 
 /* UDP loopback delivery may be asynchronous on some hosts. Don't
  * turn a scheduling delay into a false batch-semantics failure. */
-static int recv_wait(int fd, struct mmsghdr *msgs, unsigned n)
+static int recv_wait(int fd, struct mmsghdr *msgs, unsigned n, int flags)
 {
     uint64_t until = now_ms() + 1000;
     do {
-        int got = port_recvmmsg(fd, msgs, n, MSG_DONTWAIT, NULL);
+        int got = port_recvmmsg(fd, msgs, n, flags, NULL);
         if (got > 0) return got;
         if (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             return -1;
@@ -42,7 +42,7 @@ static int recv_wait(int fd, struct mmsghdr *msgs, unsigned n)
     return -1;
 }
 
-static int run(void)
+static int run(int flags)
 {
     int rx = -1, tx = -1, rc = 1;
     struct sockaddr_in addr = {0};
@@ -55,7 +55,8 @@ static int run(void)
     CHECK(port_bind(rx, (struct sockaddr *)&addr, sizeof addr) == 0);
     CHECK(getsockname(PORT_FD_ARG(rx), (struct sockaddr *)&addr, &addrlen) == 0);
     CHECK(port_connect(tx, (struct sockaddr *)&addr, sizeof addr) == 0);
-    CHECK(port_set_nonblock(rx, true) == 0);
+    struct timeval timeout = {.tv_sec = 1};
+    CHECK(port_setsockopt(rx, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
     int rcv = 512 * 1024;
     (void)port_setsockopt(rx, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
 
@@ -66,7 +67,15 @@ static int run(void)
         for (unsigned j = 0; j < DATA_LEN; j++)
             source[i][j] = (uint8_t)(i * 17u + j * 3u);
     setup_rx(rm, ri, rxdata, VLEN);
-    CHECK(port_recvmmsg(rx, rm, VLEN, MSG_DONTWAIT, NULL) < 0 &&
+    if (flags == MSG_DONTWAIT) {
+        /* A caller without a nonblocking setup guarantee still gets the
+         * wrapper's original MSG_DONTWAIT contract. */
+        CHECK(port_recvmmsg(rx, rm, VLEN, MSG_DONTWAIT, NULL) < 0 &&
+              (errno == EAGAIN || errno == EWOULDBLOCK));
+        puts("PASS: per-call nonblocking on initially blocking UDP socket");
+    }
+    CHECK(port_set_nonblock(rx, true) == 0);
+    CHECK(port_recvmmsg(rx, rm, VLEN, flags, NULL) < 0 &&
           (errno == EAGAIN || errno == EWOULDBLOCK));
     puts("PASS: empty nonblocking datagram batch");
 
@@ -85,11 +94,11 @@ static int run(void)
     CHECK(port_sendmmsg(tx, sm, 3, 0) == 3);
     int received = 0;
     while (received < 3) {
-        int got = recv_wait(rx, rm + received, VLEN - (unsigned)received);
+        int got = recv_wait(rx, rm + received, VLEN - (unsigned)received, flags);
         CHECK(got > 0 && got <= 3 - received);
         received += got;
     }
-    CHECK(port_recvmmsg(rx, rm + 3, VLEN - 3, MSG_DONTWAIT, NULL) < 0 &&
+    CHECK(port_recvmmsg(rx, rm + 3, VLEN - 3, flags, NULL) < 0 &&
           (errno == EAGAIN || errno == EWOULDBLOCK));
     const size_t lens[] = {98, 123, 567};
     for (unsigned i = 0; i < 3; i++) {
@@ -102,12 +111,12 @@ static int run(void)
      * subsequent complete datagram using the same message descriptor. */
     ri[0].iov_len = 16;
     CHECK(port_send(tx, source[0], 128, 0) == 128);
-    CHECK(recv_wait(rx, rm, 1) == 1);
+    CHECK(recv_wait(rx, rm, 1, flags) == 1);
     CHECK(rm[0].msg_hdr.msg_flags & MSG_TRUNC);
     CHECK(memcmp(rxdata[0], source[0], 16) == 0);
     ri[0].iov_len = DATA_LEN;
     CHECK(port_send(tx, source[1], 128, 0) == 128);
-    CHECK(recv_wait(rx, rm, 1) == 1);
+    CHECK(recv_wait(rx, rm, 1, flags) == 1);
     CHECK(!(rm[0].msg_hdr.msg_flags & MSG_TRUNC) && rm[0].msg_len == 128);
     CHECK(memcmp(rxdata[0], source[1], 128) == 0);
     puts("PASS: truncation flag and descriptor reuse");
@@ -120,7 +129,7 @@ static int run(void)
         sm[i].msg_hdr.msg_iov = &si[i];
         sm[i].msg_hdr.msg_iovlen = PORT_MSG_IOVLEN(1);
     }
-    const unsigned sizes[] = {1, 8, VLEN};
+    const unsigned sizes[] = {1, 8, 32};
     for (unsigned k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
         unsigned n = sizes[k];
         (void)port_now_us();
@@ -129,7 +138,7 @@ static int run(void)
             CHECK(port_sendmmsg(tx, sm, n, 0) == (int)n);
             int recv_count = 0;
             while (recv_count < (int)n) {
-                int got = recv_wait(rx, rm + recv_count, n - (unsigned)recv_count);
+                int got = recv_wait(rx, rm + recv_count, n - (unsigned)recv_count, flags);
                 CHECK(got > 0 && got <= (int)n - recv_count);
                 for (int i = recv_count; i < recv_count + got; i++) {
                     CHECK(rm[i].msg_len == DATA_LEN);
@@ -139,25 +148,31 @@ static int run(void)
             }
         }
         uint64_t elapsed = port_now_us() - start;
-        if (elapsed) printf("batch=%u verified datagrams=%u MB/s=%.1f\n", n,
+        if (elapsed) printf("batch=%u flags=%d verified datagrams=%u MB/s=%.1f\n", n, flags,
                             n * REPS, (double)n * (double)REPS * (double)DATA_LEN / (double)elapsed);
     }
     puts("PASS: repeated local byte-exact batches");
     /* Compare the explicit per-call nonblocking path with a socket
      * already configured nonblocking. Both must have the same semantics. */
-    const int empty_flags[] = {MSG_DONTWAIT, 0};
-    for (unsigned k = 0; k < sizeof empty_flags / sizeof empty_flags[0]; k++) {
-        const unsigned iterations = 20000;
-        uint64_t start = port_now_us();
-        for (unsigned i = 0; i < iterations; i++) {
-            CHECK(port_recvmmsg(rx, rm, VLEN, empty_flags[k], NULL) < 0 &&
-                  (errno == EAGAIN || errno == EWOULDBLOCK));
+    if (flags == 0) {
+        for (unsigned pair = 0; pair < 6; pair++) {
+            int empty_flags[] = {pair % 2 ? 0 : MSG_DONTWAIT,
+                                 pair % 2 ? MSG_DONTWAIT : 0};
+            for (unsigned k = 0; k < 2; k++) {
+                const unsigned iterations = 20000;
+                uint64_t start = port_now_us();
+                for (unsigned i = 0; i < iterations; i++) {
+                    CHECK(port_recvmmsg(rx, rm, VLEN, empty_flags[k], NULL) < 0 &&
+                          (errno == EAGAIN || errno == EWOULDBLOCK));
+                }
+                uint64_t elapsed = port_now_us() - start;
+                if (elapsed) printf("empty pair=%u batch=%u flags=%d ns/call=%.1f\n",
+                                    pair, (unsigned)VLEN, empty_flags[k],
+                                    (double)elapsed * 1000.0 / iterations);
+            }
         }
-        uint64_t elapsed = port_now_us() - start;
-        if (elapsed) printf("empty batch flags=%d ns/call=%.1f\n", empty_flags[k],
-                            (double)elapsed * 1000.0 / iterations);
+        puts("PASS: already-nonblocking empty batch semantics");
     }
-    puts("PASS: already-nonblocking empty batch semantics");
     rc = 0;
 cleanup:
     if (tx >= 0) port_close(tx);
@@ -168,5 +183,5 @@ cleanup:
 int main(void)
 {
     port_socket_init();
-    return run();
+    return run(MSG_DONTWAIT) || run(0);
 }

@@ -581,6 +581,9 @@ if(BUILD_TESTING)
     COMMAND "$<TARGET_FILE:lwip_data_harness>" --socket
     COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1
             "$<TARGET_FILE:lwip_data_harness>" --socket
+    COMMAND "$<TARGET_FILE:lwip_data_harness>" --vpn-socket
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1
+            "$<TARGET_FILE:lwip_data_harness>" --vpn-socket
     COMMAND "$<TARGET_FILE:lwip_data_harness>" --retransmit-gap
     COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1
             "$<TARGET_FILE:lwip_data_harness>" --retransmit-gap
