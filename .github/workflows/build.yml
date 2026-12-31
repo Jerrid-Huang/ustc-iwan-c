@@ -1139,31 +1139,24 @@ jobs:
 
       - name: Package release archives
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p dist/linux dist/windows
 
           # glibc x86_64 (dynamically linked against system libssl)
-          cp bin/iwan-client bin/iwan-client-oidc bin/iwan-server dist/linux/
+          install -m 0755 bin/iwan-client bin/iwan-client-oidc bin/iwan-server dist/linux/
           (cd dist/linux && tar czf ../iwan-linux-x86_64.tar.gz \
             iwan-client iwan-client-oidc iwan-server)
 
-          # musl static: one archive per arch, raw binaries beside them
-          # (download-artifact keeps upload-time paths: musl/iwan-linux-musl-<arch>/bin/*)
-          for d in musl/*/; do
-            artifact="$(basename "$d")"
-            arch="${artifact#iwan-linux-musl-}"
-            cp "$d/bin/iwan-client" "$d/bin/iwan-client-oidc" "$d/bin/iwan-server" dist/linux/
-            mv dist/linux/iwan-client    "dist/linux/iwan-client-${arch}-musl"
-            mv dist/linux/iwan-client-oidc "dist/linux/iwan-client-oidc-${arch}-musl"
-            mv dist/linux/iwan-server    "dist/linux/iwan-server-${arch}-musl"
-            # x86_64 keeps the historical archive name for compat
-            if [ "$arch" = "x86_64" ]; then
-              (cd dist/linux && tar czf ../iwan-linux-x86_64-musl.tar.gz \
-                iwan-client-x86_64-musl iwan-client-oidc-x86_64-musl iwan-server-x86_64-musl)
-            else
-              (cd dist/linux && tar czf "../iwan-linux-${arch}-musl.tar.gz" \
-                iwan-client-${arch}-musl iwan-client-oidc-${arch}-musl iwan-server-${arch}-musl)
-            fi
+          # musl static: restore execute permissions stripped by artifact
+          # upload/download and install directly under per-arch names.
+          # Never stage under the unsuffixed glibc filenames.
+          for arch in x86_64 i686 aarch64 armv7 riscv64 ppc64le s390x; do
+            d="musl/iwan-linux-musl-${arch}"
+            for prog in iwan-client iwan-client-oidc iwan-server; do
+              install -m 0755 "$d/bin/$prog" "dist/linux/${prog}-${arch}-musl"
+            done
+            (cd dist/linux && tar czf "../iwan-linux-${arch}-musl.tar.gz" \
+              "iwan-client-${arch}-musl" "iwan-client-oidc-${arch}-musl" "iwan-server-${arch}-musl")
           done
 
           # Windows static exes (win32/iwan-win32-<arch>/bin/*.exe).
@@ -1171,19 +1164,15 @@ jobs:
           # out of the box; pinned 0.14.1 (current upstream build) — bump
           # deliberately, not by drift. Redistribution is permitted by
           # the wintun license; WINTUN.txt documents it.
-          curl -sL --retry 3 --max-time 300 \
+          wintun_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$wintun_dir"' EXIT
+          curl -fsSL --retry 3 --max-time 300 \
             "https://www.wintun.net/builds/wintun-0.14.1.zip" \
-            -o /tmp/wintun.zip
-          mkdir -p /tmp/wintun && cd /tmp/wintun && unzip -oq /tmp/wintun.zip
-          # zip 布局：顶层 wintun/ 目录 -> wintun/bin/<arch>/wintun.dll
-          [ -f wintun/bin/amd64/wintun.dll ] && \
-            [ -f wintun/bin/x86/wintun.dll ] && \
-            [ -f wintun/bin/arm64/wintun.dll ]
-          cd "$OLDPWD"
-
-          for d in win32/*/; do
-            artifact="$(basename "$d")"
-            arch="${artifact#iwan-win32-}"
+            -o "$wintun_dir/wintun.zip"
+          unzip -oq "$wintun_dir/wintun.zip" -d "$wintun_dir"
+          # Only release artifacts, not the separate native test artifacts.
+          for arch in x86_64 i686 arm64; do
+            d="win32/iwan-win32-${arch}"
             case "$arch" in
               x86_64) wt=amd64 ;;
               i686)   wt=x86 ;;
@@ -1192,7 +1181,7 @@ jobs:
             esac
             mkdir -p "dist/windows/${arch}"
             cp "$d/bin/iwan-client.exe" "$d/bin/iwan-client-oidc.exe" "dist/windows/${arch}/"
-            cp "/tmp/wintun/wintun/bin/${wt}/wintun.dll" "dist/windows/${arch}/wintun.dll"
+            cp "$wintun_dir/wintun/bin/${wt}/wintun.dll" "dist/windows/${arch}/wintun.dll"
             cp README.md LICENSE ci/WINTUN.txt "dist/windows/${arch}/"
             if [ "$arch" = "x86_64" ]; then
               (cd "dist/windows/${arch}" && zip -qr "../../iwan-windows-x86_64.zip" .)
@@ -1202,9 +1191,8 @@ jobs:
           done
 
           # macOS native binaries (macos/iwan-macos-<arch>/bin/*)
-          for d in macos/*/; do
-            artifact="$(basename "$d")"
-            arch="${artifact#iwan-macos-}"
+          for arch in x86_64 arm64; do
+            d="macos/iwan-macos-${arch}"
             mkdir -p "dist/macos/${arch}"
             cp "$d/bin/iwan-client" "$d/bin/iwan-client-oidc" "dist/macos/${arch}/"
             # artifact upload/download can drop the exec bit; the zip
@@ -1218,25 +1206,62 @@ jobs:
 
       - name: Verify release archives
         run: |
-          set -e
-          # macOS zips: binaries must carry the exec bit, or unpacked
-          # builds fail with "Permission denied"
-          for z in dist/iwan-macos-*.zip; do
-            if ! unzip -Z -v "$z" | grep -q 'Unix file attributes (100755'; then
-              echo "::error::$z contains non-executable binaries"
-              exit 1
-            fi
-          done
-          # Windows zips: every archive must carry the exes, the
-          # arch-matching wintun.dll, plus README/LICENSE/wintun note
-          for z in dist/iwan-windows-*.zip; do
-            for f in iwan-client.exe iwan-client-oidc.exe wintun.dll \
-                     README.md LICENSE WINTUN.txt; do
-              unzip -l "$z" | grep -q "$f" || {
-                echo "::error::$z is missing $f"
-                exit 1
-              }
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+
+          # Check every Linux tar's exact members, byte identity and execute
+          # permissions after extraction, including the separate bare assets.
+          verify_linux() {
+            archive="$1"; shift
+            mkdir "$tmp/linux"
+            diff -u <(printf '%s\n' "$@" | sort) <(tar tzf "$archive" | sort)
+            tar xzf "$archive" -C "$tmp/linux"
+            for f in "$@"; do
+              test -s "dist/linux/$f"
+              test -x "dist/linux/$f"
+              test -s "$tmp/linux/$f"
+              test -x "$tmp/linux/$f"
+              cmp "dist/linux/$f" "$tmp/linux/$f"
+              rm "$tmp/linux/$f"
             done
+            rmdir "$tmp/linux"
+          }
+          verify_linux dist/iwan-linux-x86_64.tar.gz \
+            iwan-client iwan-client-oidc iwan-server
+          for prog in iwan-client iwan-client-oidc iwan-server; do
+            cmp "bin/$prog" "dist/linux/$prog"
+          done
+          for arch in x86_64 i686 aarch64 armv7 riscv64 ppc64le s390x; do
+            verify_linux "dist/iwan-linux-${arch}-musl.tar.gz" \
+              "iwan-client-${arch}-musl" "iwan-client-oidc-${arch}-musl" "iwan-server-${arch}-musl"
+            for prog in iwan-client iwan-client-oidc iwan-server; do
+              cmp "musl/iwan-linux-musl-${arch}/bin/$prog" "dist/linux/${prog}-${arch}-musl"
+            done
+          done
+
+          # A single executable member is not enough; check both macOS
+          # binaries after extraction, and the exact expected zip members.
+          for arch in x86_64 arm64; do
+            z="dist/iwan-macos-${arch}.zip"
+            diff -u <(printf '%s\n' iwan-client iwan-client-oidc | sort) <(unzip -Z1 "$z" | sort)
+            mkdir "$tmp/mac"
+            unzip -q "$z" -d "$tmp/mac"
+            for f in iwan-client iwan-client-oidc; do
+              test -s "$tmp/mac/$f"
+              test -x "$tmp/mac/$f"
+              cmp "macos/iwan-macos-${arch}/bin/$f" "$tmp/mac/$f"
+              rm "$tmp/mac/$f"
+            done
+            rmdir "$tmp/mac"
+          done
+
+          # Windows zips must contain exactly the runtime files, not tests.
+          for arch in x86_64 i686 arm64; do
+            z="dist/iwan-windows-${arch}.zip"
+            diff -u <(printf '%s\n' iwan-client.exe iwan-client-oidc.exe wintun.dll \
+              README.md LICENSE WINTUN.txt | sort) <(unzip -Z1 "$z" | sort)
+            unzip -tq "$z"
           done
 
       - name: Stage per-arch bare exes
@@ -1277,6 +1302,7 @@ jobs:
             dist/iwan-client-oidc-x86_64.exe
             dist/iwan-client-oidc-i686.exe
             dist/iwan-client-oidc-arm64.exe
+          fail_on_unmatched_files: true
           generate_release_notes: true
           # append the CI control-plane benchmark table to the auto notes
           append_body: true
