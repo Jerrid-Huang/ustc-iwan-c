@@ -565,6 +565,14 @@ if(BUILD_TESTING)
   target_link_libraries(socks_reauth_send_harness PRIVATE iwan_core)
   add_executable(port_batch_harness tests/port_batch_harness.c)
   target_link_libraries(port_batch_harness PRIVATE iwan_core)
+  if(NOT WIN32)
+    add_executable(https_ca_harness tests/https_ca_harness.c)
+    target_link_libraries(https_ca_harness PRIVATE iwan_core)
+    add_custom_target(check-https-cas
+      COMMAND "$<TARGET_FILE:https_ca_harness>"
+      DEPENDS https_ca_harness
+      USES_TERMINAL VERBATIM)
+  endif()
   # Root-free data-plane test: the lwIP bridge uploads a pattern through the
   # upload path against an in-process fake TCP peer and verifies the
   # echo (exercises tcp_write / tcp_recv / netif output / rx). Only meaningful
@@ -675,7 +683,7 @@ if(IWAN_STRICT)
   endif()
   foreach(_tgt iwan_core iwan_oidc iwan-client iwan-client-oidc iwan-server
                socks_handshake_harness socks_reauth_harness socks_reauth_send_harness lwip_data_harness lwip_fairness_harness
-               relay_socks_harness port_batch_harness)
+               relay_socks_harness port_batch_harness https_ca_harness)
     if(TARGET ${_tgt})
       target_compile_options(${_tgt} PRIVATE ${_iwan_strict_flags})
     endif()
