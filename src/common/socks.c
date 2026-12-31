@@ -1398,6 +1398,12 @@ static int socks_reauth_tunnel(SocksConfig *cfg)
      * must not leave the old fd paired with a new sid/token/header. */
     SocksConfig staged = *cfg;
     int newfd = -1;
+    /* Receive errors, keepalive failures and retry deadlines share this
+     * helper. An explicit stop observed after the round began must not
+     * start a new authentication. An already-running callback is not
+     * cancelled here. */
+    if (g_stop || g_user_stop)
+        return -1;
     if (cfg->reauth(cfg->reauth_ud, &staged, &newfd) != 0 || newfd < 0) {
         cfg->reauth_at = now_ms() + SOCKS_KEEPALIVE_MS;
         log_err("SOCKS: tunnel re-auth failed; retrying in %us",
