@@ -41,6 +41,8 @@ struct oidc_reauth_ctx {
     const char *user;
     const char *srv_user;
     const char *encrypted_pw;
+    const char *salt;       /* selected line, borrowed from cf for the session */
+    uint16_t open_mtu;
     const Config *cf;
 };
 
@@ -133,6 +135,19 @@ static char *stored_password(const char *stored, const char *domain,
     return blob;   /* plaintext format: the blob is the password */
 }
 
+/* With no valid line MTU, keep the existing configured value for
+ * ordinary inputs. Clamp to protocol bounds, and never advertise more
+ * than the local userspace cap in SOCKS mode. TUN uses the line's MTU. */
+static uint16_t oidc_open_mtu(const Opts *o, uint16_t line_mtu)
+{
+    uint16_t cap = o->socks_mtu < IWAN_MTU_MIN ? IWAN_MTU_MIN
+                   : o->socks_mtu > IWAN_MTU_MAX ? IWAN_MTU_MAX
+                   : o->socks_mtu;
+    if (line_mtu == 0 || (o->socks && line_mtu > cap))
+        return cap;
+    return line_mtu;
+}
+
 static int oidc_socks_reauth_cb(void *ud, SocksConfig *cfg, int *out_fd)
 {
     const struct oidc_reauth_ctx *rc = ud;
@@ -146,8 +161,9 @@ static int oidc_socks_reauth_cb(void *ud, SocksConfig *cfg, int *out_fd)
     /* R25-f3 F1: the OPEN MTU must match the userspace stack's negotiated
      * size (--socks-mtu, default 1380) — advertising IWAN_DEFAULT_MTU(1400)
      * made the server size 1400 while socks.c:565 drops 1381-1400B downlink. */
-    int fd = authenticate_ex(rc->user, password, NULL, rc->o->socks_mtu,
-                             rc->host, rc->port, DO_AUTH_OIDC, &res);
+    int fd = authenticate_ex_salted(rc->user, password, NULL, rc->salt,
+                                    rc->open_mtu, rc->host, rc->port,
+                                    DO_AUTH_OIDC, &res);
     if (fd < 0) {
         OPENSSL_cleanse(password, strlen(password));
         free(password);
@@ -175,7 +191,7 @@ static int oidc_socks_reauth_cb(void *ud, SocksConfig *cfg, int *out_fd)
         return -1;
     }
     socks_cfg_from_auth(cfg, &res, inner_ip_v, gateway_v, sk,
-                        res.mtu < rc->o->socks_mtu ? res.mtu : rc->o->socks_mtu);
+                        res.mtu < rc->open_mtu ? res.mtu : rc->open_mtu);
     OPENSSL_cleanse(sk, sizeof sk);
     *out_fd = fd;
     return 0;
@@ -208,7 +224,7 @@ static int run_socks_mode(const Opts *o, int fd, const uint8_t sk[16],
     cfg.listen_addr = listen;
     cfg.listen_str = o->socks_listen;
     socks_cfg_from_auth(&cfg, res, inner_ip, gateway, sk,
-                        res->mtu < o->socks_mtu ? res->mtu : o->socks_mtu);
+                        res->mtu < rc->open_mtu ? res->mtu : rc->open_mtu);
     cfg.auth_token = o->socks_token;
     cfg.open_proxy = o->socks_no_token;
     cfg.allow_remote = o->allow_remote;
@@ -365,6 +381,14 @@ void oidc_connect_server(const Opts *o, const Config *cf)
                  "\"username\" (iwan-client defaults to _rev_m_1)",
                  oidc_printable_dup(name ? name : host));
     const char *user = srv_user;
+    const char *salt;
+    if (oidc_server_salt(srv, &salt) < 0)
+        oidc_die("invalid line salt metadata; re-run --fetch");
+    uint16_t line_mtu;
+    if (oidc_server_mtu(srv, &line_mtu) < 0)
+        oidc_die("invalid line MTU (must be an integer in %d..%d); re-run --fetch",
+                 IWAN_MTU_MIN, IWAN_MTU_MAX);
+    uint16_t open_mtu = oidc_open_mtu(o, line_mtu);
 
     /* TUN device and route prep are session-independent: prepared once,
      * reused across reconnects (the server keeps the assigned IP on a
@@ -418,7 +442,8 @@ void oidc_connect_server(const Opts *o, const Config *cf)
      * iteration and scrubbed right after use. */
     struct oidc_reauth_ctx reauth_ctx = {
         .o = o, .host = host, .port = port, .user = user,
-        .srv_user = srv_user, .encrypted_pw = encrypted_pw, .cf = cf,
+        .srv_user = srv_user, .encrypted_pw = encrypted_pw, .salt = salt,
+        .open_mtu = open_mtu, .cf = cf,
     };
     bool reconnecting = false;
 #ifndef _WIN32
@@ -458,9 +483,9 @@ void oidc_connect_server(const Opts *o, const Config *cf)
 #endif
         }
         AuthResult res;
-        /* R25-f3 F1: advertise the socks-mode MTU, not the 1400 default */
-        int fd = authenticate_ex(user, password, NULL, o->socks_mtu,
-                                 host, port, DO_AUTH_OIDC, &res);
+        /* Keep the selected line metadata through every reconnect. */
+        int fd = authenticate_ex_salted(user, password, NULL, salt, open_mtu,
+                                        host, port, DO_AUTH_OIDC, &res);
         if (fd < 0) {
             OPENSSL_cleanse(password, strlen(password));
             free(password);

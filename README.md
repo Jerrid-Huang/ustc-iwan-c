@@ -54,6 +54,11 @@ Usage: iwan-client-oidc [OPTIONS] --fetch | --list | --connect | --all
 
 配置保存于 `~/.config/iwan/servers.json`，可用 `--config-dir` 修改。
 
+升级到支持分线路认证元数据的版本后，请重新运行 `--fetch`（或 `--all`）刷新旧配置；
+旧版本保存的线路可能缺少服务端下发的参数。客户端会为每条线路保留其认证元数据及有效 MTU
+（576–1500 的整数），缺失或为 0 的 MTU 仍使用原有默认值。SOCKS 模式的实际 MTU
+不会超过 `--socks-mtu` 用户态上限；TUN 模式使用有效线路 MTU 发起会话。
+
 ```bash
 # 登录获取线路配置（浏览器认证后粘贴回调 URL）
 ./iwan-client-oidc --fetch

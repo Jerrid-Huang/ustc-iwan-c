@@ -91,6 +91,10 @@ void oidc_fetch_config(Config *cf);
 void oidc_save_config(const char *path, const Config *cf);
 void oidc_load_config(const char *path, Config *cf);
 void oidc_config_free(Config *cf);
+/* Optional line metadata. Salt: absent/null -> empty, invalid type -> -1.
+ * MTU: 1 valid protocol MTU, 0 absent/null/zero, -1 invalid. */
+int oidc_server_salt(const Json *srv, const char **out);
+int oidc_server_mtu(const Json *srv, uint16_t *out);
 /* R37-FIX-A2 / A2b (R3-L18): the ONE root-write guard and the ONE
  * canonical spelling of the config path. Both live in oidc_config.c next
  * to normalize_path() and are shared by the three call sites that MUST
