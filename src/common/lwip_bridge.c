@@ -946,9 +946,13 @@ size_t ns_send(Netstack *ns, int idx, const uint8_t *data, size_t len)
         if (tcp_write(pcb, data + written, chunk, TCP_WRITE_FLAG_COPY) != ERR_OK)
             break;
         written += chunk;
-    }
-    if (written)
+        /* Keep the upstream MSS-level output cadence. Deferring output
+         * until the whole socket batch was queued improved the no-TUN
+         * mirror benchmark, but produced repeated seconds-scale stalls against
+         * a real TCP test peer. The shared contiguous read buffer and
+         * short-write ownership remain independent of this cadence. */
         tcp_output(pcb);
+    }
     return written;
 }
 
