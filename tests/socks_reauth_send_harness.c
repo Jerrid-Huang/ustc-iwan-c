@@ -29,7 +29,8 @@ static void maybe_stop_during_send(struct test_case *t)
 {
     if ((t->mode == STOP_FIRST_SEND && atomic_load(&t->attempts) == 0) ||
         (t->mode == STOP_RETRY_SEND && atomic_load(&t->attempts) != 0)) {
-        t->stopped_at = now_ms();
+        /* Teardown may send again; measure from the first stop. */
+        if (!t->stopped_at) t->stopped_at = now_ms();
         stop_test();
     }
 }
@@ -107,7 +108,7 @@ static int observe_poll(struct pollfd *fds, nfds_t nfds, int timeout)
     struct test_case *t = running;
     if (t && t->mode == STOP_AFTER_SEND && atomic_load(&t->attempts) != 0 &&
         g_socks_cfg && g_socks_cfg->session_lost) {
-        t->stopped_at = now_ms();
+        if (!t->stopped_at) t->stopped_at = now_ms();
         stop_test();
         return 0;
     }
