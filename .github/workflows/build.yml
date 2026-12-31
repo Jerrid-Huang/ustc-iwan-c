@@ -667,23 +667,26 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y zstd jq
+          sudo apt-get install -y zstd
 
       - name: Download llvm-mingw toolchain
         run: |
-          # pinned release: "latest" drifts with new upstream releases
-          # and breaks reproducibility (20260616 is known-good); bump
-          # deliberately, not by drift
+          set -euo pipefail
+          # Pin the exact official asset and its release SHA-256 together.
+          # No release-list API request (shared GitHub API limits can fail
+          # even when the pinned asset is available). Bump all three values
+          # deliberately when updating this known-good toolchain.
           TAG="20260616"
-          ASSET="$(curl -s "https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}" \
-            | jq -r '.assets[].name | select(test("ucrt-ubuntu-.*-x86_64\\.tar\\.xz$"))' \
-            | head -1)"
+          ASSET="llvm-mingw-20260616-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          SHA256="534b92e067b22a6b4441f48ae9240a3341b17825d04d577eab0cf85c44b4deda"
+          ARCHIVE="/tmp/llvm-mingw.tar.xz"
           echo "llvm-mingw $TAG asset $ASSET"
-          [ -n "$ASSET" ]
-          curl -sL --retry 3 --max-time 400 \
+          curl --fail --location --silent --show-error --retry 3 \
+            --retry-all-errors --max-time 400 \
             "https://github.com/mstorsjo/llvm-mingw/releases/download/${TAG}/${ASSET}" \
-            -o /tmp/llvm-mingw.tar.xz
-          mkdir -p /opt/llvm-mingw && tar xJf /tmp/llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1
+            -o "$ARCHIVE"
+          printf '%s  %s\n' "$SHA256" "$ARCHIVE" | sha256sum --check --strict
+          mkdir -p /opt/llvm-mingw && tar xJf "$ARCHIVE" -C /opt/llvm-mingw --strip-components=1
           echo "/opt/llvm-mingw/bin" >> "$GITHUB_PATH"
 
       - name: Download MSYS2 clangarm64 OpenSSL
