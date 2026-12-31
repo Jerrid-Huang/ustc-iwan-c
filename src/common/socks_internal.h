@@ -183,6 +183,8 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms);
 void accept_connections(int listener);
 void send_vpn_keepalive(int sockfd, const SocksConfig *cfg,
                         uint64_t *last_ka);
+/* Internal carrier drain: sockfd must already be configured nonblocking
+ * (run_socks and successful re-auth enforce this before publication). */
 int  receive_vpn(int sockfd, SocksConfig *cfg);
 
 /* ---- flow lifecycle / SOCKS5 handshake / DNS / port alloc / I/O (socks_flow.c) ---- */

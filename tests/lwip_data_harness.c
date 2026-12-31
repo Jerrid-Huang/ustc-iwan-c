@@ -50,6 +50,38 @@ static const uint8_t PEER_IP6[16] = {
 };
 
 static int g_conn = -1;
+/* Optional rootless carrier fixture for the production VPN receive path. */
+static int g_vpn_rx = -1, g_vpn_peer = -1;
+static SocksConfig g_vpn_cfg = {.inner_ip = CLIENT_IP, .mtu = 1500,
+                                .sid = 5, .token = 123};
+static bool g_vpn_error;
+
+static bool open_vpn_fixture(void)
+{
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof addr;
+    struct timeval timeout = {.tv_sec = 1};
+    g_vpn_peer = port_socket(AF_INET, SOCK_DGRAM, 0);
+    g_vpn_rx = port_socket(AF_INET, SOCK_DGRAM, 0);
+    return g_vpn_rx >= 0 && g_vpn_peer >= 0 &&
+           port_bind(g_vpn_peer, (struct sockaddr *)&addr, sizeof addr) == 0 &&
+           getsockname(PORT_FD_ARG(g_vpn_peer), (struct sockaddr *)&addr, &len) == 0 &&
+           port_connect(g_vpn_rx, (struct sockaddr *)&addr, sizeof addr) == 0 &&
+           getsockname(PORT_FD_ARG(g_vpn_rx), (struct sockaddr *)&addr, &len) == 0 &&
+           port_connect(g_vpn_peer, (struct sockaddr *)&addr, sizeof addr) == 0 &&
+           port_setsockopt(g_vpn_rx, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0 &&
+           port_set_nonblock(g_vpn_rx, true) == 0;
+}
+
+static void close_vpn_fixture(void)
+{
+    if (g_vpn_peer >= 0) port_close(g_vpn_peer);
+    if (g_vpn_rx >= 0) port_close(g_vpn_rx);
+    g_vpn_peer = g_vpn_rx = -1;
+}
+
 
 /* ---- fake peer state ---- */
 static uint32_t g_client_seq;    /* next seq expected from the client */
@@ -196,7 +228,22 @@ static void peer_reply(uint32_t seq, uint32_t ack, uint8_t flags,
                        g_client_lport, seq, ack, flags, payload, paylen,
                        mss_opt, wscale);
     }
-    ns_rx_packet(&g_ns, out, n);
+    if (g_vpn_rx >= 0) {
+        /* Test the actual carrier's read/validation/dispatch, not merely
+         * the bridge. Each synthetic reply stays inside loopback. */
+        uint8_t frame[2048 + 8];
+        pkt_hdr(PT_DATA, 0, g_vpn_cfg.sid, g_vpn_cfg.token, frame);
+        memcpy(frame + 8, out, n);
+        struct pollfd poll = {.fd = PORT_FD_ARG(g_vpn_rx), .events = POLLIN};
+        if (g_vpn_error ||
+            port_send(g_vpn_peer, frame, n + 8, 0) != (ssize_t)(n + 8) ||
+            port_poll(&poll, 1, 1000) <= 0 ||
+            receive_vpn(g_vpn_rx, &g_vpn_cfg) != 0 ||
+            g_vpn_cfg.session_lost)
+            g_vpn_error = true;
+    } else {
+        ns_rx_packet(&g_ns, out, n);
+    }
 }
 
 /* consume one inner IP packet from the bridge's tx queue */
@@ -320,7 +367,6 @@ static int run_socket_case(const uint8_t *pattern)
 {
     struct sockaddr_in peer = {0};
     int client = -1, server = -1, rc = 1;
-    port_socket_init();
     if (loopback_pair(&client, &server) < 0)
         goto out;
     g_flows = calloc(MAX_FLOWS, sizeof *g_flows);
@@ -350,9 +396,9 @@ static int run_socket_case(const uint8_t *pattern)
     bool shut = false;
     uint64_t start = now_ms();
     uint64_t deadline = start + 15000u + g_total / 50000u;
-    while (now_ms() < deadline) {
+    while (now_ms() < deadline && !g_vpn_error) {
         const TxItem *it;
-        while ((it = ns_tx_peek(&g_ns)) != NULL) {
+        while (!g_vpn_error && (it = ns_tx_peek(&g_ns)) != NULL) {
             peer_feed(ns_tx_item_buf(it) + 8, ns_tx_item_len(it) - 8);
             ns_tx_pop(&g_ns);
         }
@@ -383,7 +429,7 @@ static int run_socket_case(const uint8_t *pattern)
             buf_clear(&c->rxq);
         }
         ns_tick(&g_ns, now_ms());
-        if (received == g_total && f->local_eof && c->state == NS_CLOSED) {
+        if (!g_vpn_error && received == g_total && f->local_eof && c->state == NS_CLOSED) {
             rc = 0;
             break;
         }
@@ -392,8 +438,8 @@ static int run_socket_case(const uint8_t *pattern)
             received, g_total, (int)f->local_eof);
     uint64_t elapsed = now_ms() - start;
     if (rc == 0 && elapsed > 0)
-        printf("socket echo: %.1f MB/s (%zu verified bytes in %llu ms)\n",
-               (double)received / (double)elapsed / 1000.0, received,
+        printf("%s echo: %.1f MB/s (%zu verified bytes in %llu ms)\n",
+               g_vpn_rx >= 0 ? "UDP fixture" : "socket", (double)received / (double)elapsed / 1000.0, received,
                (unsigned long long)elapsed);
     flow_free(f);
     if (g_flow_end != 0 || g_flow_len != 0)
@@ -677,14 +723,15 @@ fail:
 
 int main(int argc, char **argv)
 {
-    bool socket_case = argc == 2 && strcmp(argv[1], "--socket") == 0;
+    bool vpn_case = argc == 2 && strcmp(argv[1], "--vpn-socket") == 0;
+    bool socket_case = vpn_case || (argc == 2 && strcmp(argv[1], "--socket") == 0);
     bool lifetime = argc == 2 && strcmp(argv[1], "--lifetime") == 0;
     bool connect_reply = argc == 2 && strcmp(argv[1], "--connect-reply") == 0;
     bool retransmit_gap = argc == 2 && strcmp(argv[1], "--retransmit-gap") == 0;
     bool retransmit_adjacent = argc == 2 && strcmp(argv[1], "--retransmit-adjacent") == 0;
     if (argc != 1 && !socket_case && !lifetime && !connect_reply &&
         !retransmit_gap && !retransmit_adjacent) {
-        fprintf(stderr, "usage: %s [--socket|--lifetime|--connect-reply|--retransmit-gap|--retransmit-adjacent]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--socket|--vpn-socket|--lifetime|--connect-reply|--retransmit-gap|--retransmit-adjacent]\n", argv[0]);
         return 2;
     }
     g_reorder = getenv("IWAN_TEST_REORDER") != NULL;
@@ -719,7 +766,7 @@ int main(int argc, char **argv)
         g_bench = 0;
     }
     if (socket_case) {
-        if (!g_bench)
+        if (!g_bench || vpn_case)
             g_total = 2u * 1024u * 1024u + 173u;
         g_bench = 0;       /* never skip a byte check for this regression */
     }
@@ -769,7 +816,13 @@ int main(int argc, char **argv)
         return rc;
     }
     if (socket_case) {
-        int rc = run_socket_case(pattern);
+        port_socket_init();
+        int rc = (!vpn_case || open_vpn_fixture()) ? run_socket_case(pattern) : 1;
+        if (vpn_case) {
+            close_vpn_fixture();
+            if (rc == 0)
+                puts("PASS: prepared UDP carrier, byte-exact transfer and half-close");
+        }
         free(pattern);
         return rc;
     }

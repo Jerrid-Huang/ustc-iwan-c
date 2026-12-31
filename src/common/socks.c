@@ -1163,8 +1163,8 @@ static int vpn_handle_datagram(int sockfd, SocksConfig *cfg, uint8_t *b,
     return vpn_handle_data(cfg, b, n, copy);
 }
 
-/* recvmmsg drain: one syscall per up-to-64 datagrams, MSG_DONTWAIT so
- * the poll in wait_events stays the only latency source (passing a
+/* recvmmsg drain: up to 64 datagrams without blocking, so the poll
+ * in wait_events stays the only latency source (passing a
  * non-NULL timeout to recvmmsg does NOT bound the first packet's
  * wait, kernel do_recvmmsg bug). 2KB per slot covers any server
  * datagram (inner MTU <= 1500 + 8B header); oversized packets are
@@ -1182,6 +1182,18 @@ static int vpn_handle_datagram(int sockfd, SocksConfig *cfg, uint8_t *b,
  * race at full ring (spurious -ENOBUFS that kills the multishot,
  * kernel io_ring_buffer_select). Keep recvmmsg + poll. */
 int receive_vpn(int sockfd, SocksConfig *cfg) {
+    /* The production caller run_socks refuses initial
+     * nonblock failure, and socks_reauth_tunnel prepares each replacement
+     * before swap. Neither the loop nor its DNS workers change that mode.
+     * Winsock emulates MSG_DONTWAIT with an extra FIONBIO on each call;
+     * use the already-nonblocking socket instead. Keep native per-call
+     * MSG_DONTWAIT on POSIX. Do not extend this assumption to the TUN
+     * pump (its initial nonblock failure is nonfatal). */
+#ifdef _WIN32
+    const int recv_flags = 0;
+#else
+    const int recv_flags = MSG_DONTWAIT;
+#endif
     enum { RX_VLEN = 64, RX_SLOT = NS_RX_SLOT };
     /* R37 R1E-3: the recvmmsg iov_len below is what the kernel writes into
      * each zero-copy pool slot, so it must equal the bridge's slot capacity.
@@ -1234,7 +1246,7 @@ int receive_vpn(int sockfd, SocksConfig *cfg) {
                     copy_msgs[i].msg_hdr.msg_iovlen = 1;
                 }
                 int v = port_recvmmsg(sockfd, copy_msgs, RX_VLEN,
-                                      MSG_DONTWAIT, NULL);
+                                      recv_flags, NULL);
                 if (v < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
                     errno != ECONNREFUSED && errno != EINTR) {
                     log_err("receive_vpn: recvmmsg (copy fallback): %s",
@@ -1265,7 +1277,7 @@ int receive_vpn(int sockfd, SocksConfig *cfg) {
             rx_msgs[i].msg_hdr.msg_iovlen = 1;
         }
         int v = port_recvmmsg(sockfd, rx_msgs, (unsigned)got,
-                              MSG_DONTWAIT, NULL);
+                              recv_flags, NULL);
         /* A-4: last_rx is NOT refreshed here merely because a datagram
          * was received — the old "v > 0 => refresh" rule let a peer
          * keep the stale-session watchdog asleep by flooding frames

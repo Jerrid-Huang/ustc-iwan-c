@@ -8,10 +8,22 @@
 #include <string.h>
 
 #include "common.h"
+#include "util.h"
 
 static int fail_nonblock_fd = -1;
+static unsigned fail_setup_step, setup_calls, recv_calls, bad_recv_flags;
+static int setup_listener = -1;
+static bool observe_rx;
+
 static int inject_nonblock(int fd, bool enabled)
 {
+    if (enabled && fail_setup_step) {
+        if (++setup_calls == 1) setup_listener = fd;
+        if (setup_calls == fail_setup_step) {
+            errno = EIO;
+            return -1;
+        }
+    }
     if (enabled && fd == fail_nonblock_fd) {
         errno = EIO;
         return -1;
@@ -21,11 +33,34 @@ static int inject_nonblock(int fd, bool enabled)
 
 static void observe_sleep(unsigned ms);
 
+static int observe_recvmmsg(int fd, struct mmsghdr *msgs, unsigned count,
+                            int flags, struct timespec *timeout)
+{
+    if (fail_setup_step) {
+        /* A broken startup gate must fail the test, not block in receive. */
+        ++recv_calls;
+        atomic_store(&g_stop, true);
+        errno = EIO;
+        return -1;
+    }
+    if (observe_rx) {
+        ++recv_calls;
+#ifdef _WIN32
+        if (flags != 0) ++bad_recv_flags;
+#else
+        if (flags != MSG_DONTWAIT) ++bad_recv_flags;
+#endif
+    }
+    return port_recvmmsg(fd, msgs, count, flags, timeout);
+}
+
+#define port_recvmmsg observe_recvmmsg
 #define port_set_nonblock inject_nonblock
 #define port_sleep_ms observe_sleep
 #include "../src/common/socks.c"
 #undef port_sleep_ms
 #undef port_set_nonblock
+#undef port_recvmmsg
 
 struct inject_reauth {
     int fd;
@@ -79,6 +114,113 @@ static bool same_session(const SocksConfig *cfg, const SocksConfig *old)
            cfg->gateway == old->gateway && cfg->mtu == old->mtu &&
            memcmp(cfg->xor_key, old->xor_key, sizeof cfg->xor_key) == 0 &&
            memcmp(cfg->dns, old->dns, sizeof cfg->dns) == 0;
+}
+
+/* Check the actual receiver on an already prepared session socket.
+ * Three signed synthetic ECHO requests exercise real batch receive and
+ * dispatch; test both pool and exhausted-pool copy drain, with bounded
+ * timeouts if the underlying fd accidentally remains blocking. */
+static bool check_prepared_rx(int fd, SocksConfig *cfg, bool copy)
+{
+    int peer = port_socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof addr;
+    struct timeval timeout = {.tv_sec = 1};
+    void *held[512];
+    int held_count = 0;
+    uint64_t previous_rx = cfg->last_rx;
+    bool previous_lost = cfg->session_lost;
+    buf_t request, reply;
+    buf_init(&request);
+    buf_init(&reply);
+    bool ok = false;
+
+    if (peer < 0 ||
+        port_bind(peer, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        getsockname(PORT_FD_ARG(peer), (struct sockaddr *)&addr, &len) != 0 ||
+        port_connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        getsockname(PORT_FD_ARG(fd), (struct sockaddr *)&addr, &len) != 0 ||
+        port_connect(peer, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        port_set_nonblock(peer, true) != 0 ||
+        port_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) != 0)
+        goto out;
+
+    if (copy) {
+        held_count = ns_rx_buf_acquire(held, 512);
+        if (held_count == 0 || held_count == 512)
+            goto out;
+    }
+    recv_calls = bad_recv_flags = 0;
+    observe_rx = true;
+    cfg->last_rx = 1;
+    cfg->session_lost = false;
+    if (receive_vpn(fd, cfg) != 0 || cfg->last_rx != 1 || cfg->session_lost ||
+        recv_calls == 0)
+        goto out;
+    ctrl_hdr(&request, PT_ECHO_REQ, cfg->encryption, cfg->sid, cfg->token);
+    ctrl_hdr(&reply, PT_ECHO_RES, cfg->encryption, cfg->sid, cfg->token);
+    for (unsigned i = 0; i < 3; ++i)
+        if (port_send(peer, request.data, request.len, 0) != (ssize_t)request.len)
+            goto out;
+
+    unsigned received = 0;
+    uint64_t deadline = now_ms() + 1000;
+    while (received < 3 && now_ms() < deadline) {
+        struct pollfd p = {.fd = PORT_FD_ARG(fd), .events = POLLIN};
+        if (port_poll(&p, 1, 20) < 0 || receive_vpn(fd, cfg) != 0 || cfg->session_lost)
+            goto out;
+        for (;;) {
+            uint8_t got[64];
+            ssize_t n = port_recv(peer, got, sizeof got, 0);
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                break;
+            if (n != (ssize_t)reply.len || memcmp(got, reply.data, reply.len) != 0)
+                goto out;
+            ++received;
+        }
+    }
+    ok = received == 3 && cfg->last_rx != 1 && recv_calls > 1 &&
+         receive_vpn(fd, cfg) == 0 && !cfg->session_lost && bad_recv_flags == 0;
+out:
+    observe_rx = false;
+    cfg->last_rx = previous_rx;
+    cfg->session_lost = previous_lost;
+    for (int i = 0; i < held_count; ++i)
+        ns_rx_buf_release(held[i]);
+    buf_free(&request);
+    buf_free(&reply);
+    if (peer >= 0) port_close(peer);
+    return ok;
+}
+
+/* Listener and session nonblock failures must abort before any receive.
+ * The socket owner still closes both handles on either early return. */
+static bool check_startup_nonblock_failure(unsigned step)
+{
+    int fd = port_socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    SocksConfig cfg = {0};
+    cfg.listen_addr.sin_family = AF_INET;
+    cfg.listen_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    cfg.listen_str = "127.0.0.1:0";
+    cfg.inner_ip = 0xc6120002u;
+    cfg.gateway = 0xc6120001u;
+    cfg.mtu = 1380;
+    setup_calls = recv_calls = 0;
+    setup_listener = -1;
+    fail_setup_step = step;
+    atomic_store(&g_user_stop, false);
+    atomic_store(&g_stop, false);
+    int rc = run_socks(fd, &cfg);
+    fail_setup_step = 0;
+    bool ok = rc == -1 && setup_calls == step && recv_calls == 0 &&
+              setup_listener >= 0 && !valid_fd(setup_listener) && !valid_fd(fd);
+    if (valid_fd(fd)) port_close(fd);
+    if (setup_listener >= 0 && valid_fd(setup_listener)) port_close(setup_listener);
+    g_socks_cfg = NULL;
+    return ok;
 }
 
 /* Drive the actual listener/event loop through a failed rebuild. Use the
@@ -270,6 +412,10 @@ int main(void)
           cfg.ka_fail == old.ka_fail && cfg.session_lost == old.session_lost,
           "failed nonblock preserves old queue and health state");
     CHECK(cfg.reauth_at >= before + SOCKS_KEEPALIVE_MS, "failed nonblock schedules retry");
+    CHECK(check_prepared_rx(oldfd, &cfg, false),
+          "old carrier after failed replacement drains empty and nonempty UDP");
+    CHECK(check_prepared_rx(oldfd, &cfg, true),
+          "old carrier after failed replacement drains exhausted RX pool");
 
     int replacement = port_socket(AF_INET, SOCK_DGRAM, 0);
     if (replacement < 0) return 2;
@@ -282,6 +428,10 @@ int main(void)
     socks_reauth_swap(&oldfd, nfd, &cfg);
     CHECK(oldfd == replacement && g_sockfd == replacement && valid_fd(replacement) &&
           !valid_fd(previous), "successful swap closes only old fd");
+    CHECK(check_prepared_rx(oldfd, &cfg, false),
+          "prepared replacement drains empty and nonempty UDP");
+    CHECK(check_prepared_rx(oldfd, &cfg, true),
+          "prepared replacement drains exhausted RX pool");
     uint8_t new_header[8];
     pkt_hdr(PT_DATA_ENC, 1, 22, 222, new_header);
     CHECK(cfg.sid == 22 && cfg.token == 222 && cfg.encryption == 1 &&
@@ -361,5 +511,9 @@ int main(void)
     g_flows = NULL;
     if (!run_loop_case(false) || !run_loop_case(true))
         return 2;
+    CHECK(check_startup_nonblock_failure(1),
+          "listener nonblock failure aborts before any receive");
+    CHECK(check_startup_nonblock_failure(2),
+          "initial carrier nonblock failure aborts before any receive");
     return failures ? 1 : 0;
 }

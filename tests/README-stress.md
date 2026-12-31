@@ -68,7 +68,10 @@ cmake --build build --target port_batch_harness
 This rootless check binds only an ephemeral loopback UDP socket. It verifies
 empty nonblocking batches, partial receives, mixed scatter/gather datagram
 boundaries, truncation and descriptor reuse, then checks repeated 1/8/32-message
-batches byte-for-byte. It is also part of `check-socks-upload` and the native
+batches byte-for-byte using both receive flags on an already nonblocking
+socket. An initially blocking socket still exercises the generic
+`MSG_DONTWAIT` contract. The 64-descriptor empty check alternates six paired
+orders on the same socket. It is also part of `check-socks-upload` and the native
 Windows regression jobs.
 
 The printed MB/s and empty-receive ns/call are **non-gating mechanism
@@ -76,3 +79,23 @@ measurements** for the platform wrappers, not tunnel bandwidth or Internet
 latency. Compare them only across matched runs on the same host. The flags=0
 case intentionally uses an already-configured nonblocking socket; it is not a
 recommendation to omit `MSG_DONTWAIT` on arbitrary sockets.
+
+
+The SOCKS UDP receiver on Windows now relies on its own checked nonblocking
+setup, including every replacement carrier; it avoids the redundant per-batch
+`FIONBIO` used by Winsock to emulate `MSG_DONTWAIT`. POSIX flags, the TUN
+pump (which can continue after nonblocking setup fails), and the general
+wrapper API/semantics are unchanged. The native CI mechanism comparison
+on the prior version (run 536, 32 descriptors) found empty wrapper cost
+813.4 to 433.9 ns/call on Windows x64, 911.1 to 461.8 on Windows ARM64,
+and 740.6 to 373.1 on WoW64. Both Linux architectures showed little
+difference; macOS ARM64 favored the existing flag in that single comparison.
+These are not end-to-end throughput or latency measurements.
+
+The existing re-auth harness now checks initial nonblocking setup failures,
+and both empty and nonempty receives on the old and new carrier (including
+an exhausted zero-copy pool). `lwip_data_harness --vpn-socket` sends the fake
+peer's valid replies through a real prepared loopback UDP socket into the
+production receive function, then verifies every byte and the existing
+half-close condition. It runs in addition to the original direct-bridge
+`--socket` cases; IPv6 with reordered echo is covered too.
