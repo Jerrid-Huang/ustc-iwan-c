@@ -1,5 +1,5 @@
 # CI matrix (all CMake now, no Makefile):
-#   linux-native — x86_64 native, gcc + clang, -Werror
+#   linux-native — x86_64 native gcc + clang; ARM64 native gcc, -Werror
 #   sanitize     — ASan+UBSan gcc build (no -Werror: sanitizer
 #                  instrumentation trips known warnings; the grep gate
 #                  below still fails on any warning/error)
@@ -8,6 +8,8 @@
 #                  s390x), qemu smoke where the arch is not runnable
 #   win-cross    — MinGW-w64 static exes for Windows x86_64 + i686,
 #                  wine smoke + real wire test (x86_64)
+#   windows-upload* — real Winsock data-path regressions on x64,
+#                     WoW64 (i686 binaries) and native Windows ARM64
 #   win-arm64    — Windows ARM64 via llvm-mingw (clang) + the prebuilt
 #                  MSYS2 clangarm64 OpenSSL (no mingw-aarch64 Configure
 #                  target exists in OpenSSL 3.x)
@@ -42,7 +44,9 @@ jobs:
       fail-fast: false
       matrix:
         cc: [gcc, clang]
-    steps:
+    env:
+      IWAN_NATIVE_ARTIFACT_SUFFIX: ''
+    steps: &linux_native_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install dependencies
@@ -84,7 +88,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: build-log-${{ matrix.cc }}
+          name: build-log-${{ matrix.cc }}${{ env.IWAN_NATIVE_ARTIFACT_SUFFIX }}
           path: build-${{ matrix.cc }}.log
           if-no-files-found: error
 
@@ -117,7 +121,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: iwan-${{ matrix.cc }}
+          name: iwan-${{ matrix.cc }}${{ env.IWAN_NATIVE_ARTIFACT_SUFFIX }}
           path: |
             bin/iwan-client
             bin/iwan-client-oidc
@@ -125,6 +129,24 @@ jobs:
             build-${{ matrix.cc }}.log
             SHASUMS.txt
           if-no-files-found: error
+
+  # The musl cross matrix exercises ARM64 only through QEMU --help.
+  # Run the full strict native build and rootless data-path suite on
+  # actual ARM hardware as well; keep the existing x64 jobs independent.
+  linux-native-arm64:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    concurrency:
+      group: linux-native-arm64-${{ github.ref }}-${{ matrix.cc }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc]
+    env:
+      IWAN_NATIVE_ARTIFACT_SUFFIX: -arm64
+    steps: *linux_native_steps
 
   sanitize:
     runs-on: ubuntu-24.04
@@ -473,12 +495,14 @@ jobs:
             prefix: x86_64-w64-mingw32-
             toolchain: windows-x86_64.cmake
             pe: "PE32+"
+            test_arch: x64
           - arch: i686
             mingw_pkg: gcc-mingw-w64-i686
             openssl_target: mingw
             prefix: i686-w64-mingw32-
             toolchain: windows-i686.cmake
             pe: "PE32 "
+            test_arch: i686
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -608,12 +632,27 @@ jobs:
           python3 tests/socks_handshake.py --harness /tmp/harness-wine.sh \
             --token review-token
 
+      - name: Verify native regression binaries (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          for b in bin/lwip_data_harness.exe bin/lwip_fairness_harness.exe \
+                   bin/socks_reauth_harness.exe bin/socks_reauth_send_harness.exe; do
+            if ! file "$b" | grep -q '${{ matrix.pe }}'; then
+              echo "::error::$b is not a ${{ matrix.pe }} binary"
+              exit 1
+            fi
+            imports="$(objdump -p "$b")"
+            if grep -Ei 'DLL Name: .*(libssl|libcrypto|winpthread)' <<< "$imports"; then
+              echo "::error::$b has a non-system DLL dependency"
+              exit 1
+            fi
+          done
+
       # Separate test-only artifact: never add harnesses to a release zip.
       - name: Upload native Windows regression binaries
-        if: matrix.arch == 'x86_64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-socks-upload-windows-x64
+          name: test-socks-upload-windows-${{ matrix.test_arch }}
           path: |
             bin/lwip_data_harness.exe
             bin/lwip_fairness_harness.exe
@@ -642,10 +681,11 @@ jobs:
       contents: read
     env:
       IWAN_TEST_BENCH_BYTES: '33554605'
-    steps:
+      IWAN_NATIVE_TEST_ARTIFACT: test-socks-upload-windows-x64
+    steps: &windows_upload_steps
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-socks-upload-windows-x64
+          name: ${{ env.IWAN_NATIVE_TEST_ARTIFACT }}
       - name: IPv4 socket transfer and half-close
         run: .\lwip_data_harness.exe --socket
       - name: IPv6 socket transfer with reordered echo
@@ -703,10 +743,36 @@ jobs:
         timeout-minutes: 2
         run: .\socks_reauth_send_harness.exe
 
+  # Test 32-bit Windows binaries under WoW64 on a real Windows host.
+  windows-upload-i686:
+    needs: win-cross
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      IWAN_TEST_BENCH_BYTES: '33554605'
+      IWAN_NATIVE_TEST_ARTIFACT: test-socks-upload-windows-i686
+    steps: *windows_upload_steps
+
+  # Native ARM64 runner; use the exact cross-built binaries. Keep it
+  # independent of x64/i686 jobs so one failed build cannot mask the
+  # other architecture's behavioral results. No secrets or admin access.
+  windows-upload-arm64:
+    needs: win-arm64
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      IWAN_TEST_BENCH_BYTES: '33554605'
+      IWAN_NATIVE_TEST_ARTIFACT: test-socks-upload-windows-arm64
+    steps: *windows_upload_steps
+
   # Windows ARM64: OpenSSL has no mingw-aarch64 Configure target, so the
   # toolchain is llvm-mingw (clang) and the OpenSSL sysroot is the
-  # prebuilt MSYS2 clangarm64 package. Link check + PE verification only
-  # (no wine support for arm64 Windows binaries on Linux runners).
+  # prebuilt MSYS2 clangarm64 package. Cross-build here, then execute
+  # the same rootless data-path suite on the native Windows runner.
   win-arm64:
     runs-on: ubuntu-24.04
     permissions:
@@ -757,6 +823,7 @@ jobs:
       - name: Configure
         run: |
           cmake -B build \
+            -DBUILD_TESTING=ON \
             -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/windows-arm64.cmake \
             -DIWAN_OPENSSL_DIR=/opt/ossl-arm64/clangarm64 \
             -DIWAN_STATIC=ON -DIWAN_WERROR=ON
@@ -772,16 +839,33 @@ jobs:
 
       - name: Verify PE binaries (arm64)
         run: |
-          file bin/iwan-client.exe bin/iwan-client-oidc.exe
-          # GNU file prints the arch as "Aarch64" (older) or "aarch64"
-          if ! file bin/iwan-client.exe | grep -qiE 'PE32\+.*(aarch64|arm64)'; then
-            echo "::error::bin/iwan-client.exe is not a PE32+ aarch64 binary"
-            exit 1
-          fi
-          if ! file bin/iwan-client-oidc.exe | grep -qiE 'PE32\+.*(aarch64|arm64)'; then
-            echo "::error::bin/iwan-client-oidc.exe is not a PE32+ aarch64 binary"
-            exit 1
-          fi
+          set -euo pipefail
+          # Verify release and test binaries before publishing either.
+          for b in bin/iwan-client.exe bin/iwan-client-oidc.exe \
+                   bin/lwip_data_harness.exe bin/lwip_fairness_harness.exe \
+                   bin/socks_reauth_harness.exe bin/socks_reauth_send_harness.exe; do
+            if ! file "$b" | grep -qiE 'PE32\+.*(aarch64|arm64)'; then
+              echo "::error::$b is not a PE32+ aarch64 binary"
+              exit 1
+            fi
+            imports="$(llvm-objdump -p "$b")"
+            if grep -Ei 'DLL Name: .*(libssl|libcrypto|winpthread)' <<< "$imports"; then
+              echo "::error::$b has a non-system DLL dependency"
+              exit 1
+            fi
+          done
+
+      - name: Upload native Windows regression binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-socks-upload-windows-arm64
+          path: |
+            bin/lwip_data_harness.exe
+            bin/lwip_fairness_harness.exe
+            bin/socks_reauth_harness.exe
+            bin/socks_reauth_send_harness.exe
+          retention-days: 3
+          if-no-files-found: error
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
