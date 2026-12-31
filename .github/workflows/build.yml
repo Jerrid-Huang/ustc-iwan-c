@@ -108,6 +108,8 @@ jobs:
         env:
           IWAN_TEST_BENCH_BYTES: '33554605'   # also log non-gating MB/s
         run: cmake --build build --target check-socks-upload
+      - name: Offline HTTPS CA discovery
+        run: cmake --build build --target check-https-cas
 
       - name: Smoke test
         run: |
@@ -287,6 +289,9 @@ jobs:
           ./bin/lwip_fairness_harness
           IWAN_TEST_CONNS=4 ./bin/lwip_fairness_harness
           IWAN_TEST_CONNS=16 ./bin/lwip_fairness_harness
+
+      - name: Offline HTTPS CA discovery (ASan+UBSan)
+        run: ./bin/https_ca_harness
 
       - name: Prepared UDP carrier and half-close (ASan+UBSan)
         run: |
@@ -1037,6 +1042,8 @@ jobs:
         env:
           IWAN_TEST_BENCH_BYTES: '33554605'
         run: cmake --build build --target check-socks-upload
+      - name: Offline HTTPS CA discovery
+        run: cmake --build build --target check-https-cas
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -166,6 +166,9 @@ static int https_ctx_load_cas(SSL_CTX *ctx)
         "/etc/pki/tls/certs/ca-bundle.crt",
         "/etc/ssl/cert.pem",
         "/etc/pki/tls/cacert.pem",
+        /* openSUSE exports its generated server-auth trust bundle here.
+         * Static builds cannot rely on the host OpenSSL's compiled paths. */
+        "/etc/ssl/ca-bundle.pem",
     };
     const char *ca = getenv("SSL_CERT_FILE");
 
@@ -240,6 +243,8 @@ static int https_ctx_load_cas(SSL_CTX *ctx)
             if (ca)
                 log_info("HTTPS: falling back to system CA bundle '%s'",
                          cands[i]);
+            else
+                log_debug("HTTPS: using system CA bundle '%s'", cands[i]);
             return 0;
         }
         https_ssl_err(ebuf, sizeof ebuf);
@@ -253,7 +258,7 @@ static int https_ctx_load_cas(SSL_CTX *ctx)
         log_err("no CA bundle found: set SSL_CERT_FILE or install one of "
                 "/etc/ssl/certs/ca-certificates.crt, "
                 "/etc/pki/tls/certs/ca-bundle.crt, /etc/ssl/cert.pem, "
-                "/etc/pki/tls/cacert.pem");
+                "/etc/pki/tls/cacert.pem, /etc/ssl/ca-bundle.pem (openSUSE)");
     }
     return -1;
 #endif
