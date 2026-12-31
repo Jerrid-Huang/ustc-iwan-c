@@ -553,7 +553,7 @@ if(BUILD_TESTING)
   add_executable(socks_handshake_harness tests/socks_handshake_harness.c)
   target_link_libraries(socks_handshake_harness PRIVATE iwan_core)
   # Root-free data-plane test: the lwIP bridge uploads a pattern through the
-  # readv/commit path against an in-process fake TCP peer and verifies the
+  # upload path against an in-process fake TCP peer and verifies the
   # echo (exercises tcp_write / tcp_recv / netif output / rx). Only meaningful
   # for the lwip stack.
   add_executable(lwip_data_harness tests/lwip_data_harness.c)
@@ -562,6 +562,15 @@ if(BUILD_TESTING)
   # per-conn tx-queue fair-share gate, NS_TX_CONN_CAP).
   add_executable(lwip_fairness_harness tests/lwip_fairness_harness.c)
   target_link_libraries(lwip_fairness_harness PRIVATE iwan_core)
+  # Rootless native smoke, independent of the Linux-only "test" target.
+  # Use target paths so redirected output dirs and multi-config builds work.
+  add_custom_target(check-socks-upload
+    COMMAND "$<TARGET_FILE:lwip_data_harness>" --socket
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1
+            "$<TARGET_FILE:lwip_data_harness>" --socket
+    COMMAND "$<TARGET_FILE:lwip_fairness_harness>"
+    DEPENDS lwip_data_harness lwip_fairness_harness
+    USES_TERMINAL VERBATIM)
   # R47-FIXA-I1: relay RFC1929 auth-loop regression harness. Drives the REAL
   # relay (relay_proxy_start -> rp_conn_main -> rp_handle_socks) as a SOCKS5
   # client and asserts the pr==2 / pr==0 / counted-lockout contract — the

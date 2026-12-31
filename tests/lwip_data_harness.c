@@ -13,6 +13,7 @@
  * (zeroed outer header, no XOR), MTU 1500.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,7 @@
 #include "common.h"
 #include "ipv4.h"
 #include "protocol.h"
-#include "tcpstack.h"
+#include "socks_internal.h"
 #include "util.h"
 
 #define CLIENT_IP   0xC6120002u   /* 198.18.0.2 */
@@ -45,7 +46,6 @@ static const uint8_t PEER_IP6[16] = {
     0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1  /* 2001:db8::1 */
 };
 
-static Netstack g_ns;
 static int g_conn = -1;
 
 /* ---- fake peer state ---- */
@@ -289,8 +289,129 @@ static void peer_feed(const uint8_t *pkt, size_t n)
     }
 }
 
-int main(void)
+/* The normal fixture below tests the bridge in isolation. --socket also
+ * drives the production flow reader over a real TCP socket (including
+ * Winsock); the fake peer and all socket traffic stay on this machine. */
+static int loopback_pair(int *client, int *server)
 {
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t alen = sizeof a;
+    int listener = port_socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0)
+        return -1;
+    int ok = port_bind(listener, (struct sockaddr *)&a, sizeof a) == 0 &&
+             port_listen(listener, 1) == 0 &&
+             getsockname(PORT_FD_ARG(listener), (struct sockaddr *)&a, &alen) == 0 &&
+             (*client = port_socket(AF_INET, SOCK_STREAM, 0)) >= 0 &&
+             port_connect(*client, (struct sockaddr *)&a, sizeof a) == 0 &&
+             (*server = port_accept(listener, NULL, NULL)) >= 0 &&
+             port_set_nonblock(*client, true) == 0 &&
+             port_set_nonblock(*server, true) == 0;
+    port_close(listener);
+    return ok ? 0 : -1;
+}
+
+static int run_socket_case(const uint8_t *pattern)
+{
+    struct sockaddr_in peer = {0};
+    int client = -1, server = -1, rc = 1;
+    port_socket_init();
+    if (loopback_pair(&client, &server) < 0)
+        goto out;
+    g_flows = calloc(MAX_FLOWS, sizeof *g_flows);
+    if (!g_flows)
+        goto out;
+
+    /* Leave the only live flow above two empty slots: a scan bounded by
+     * the live COUNT instead of the last live INDEX will skip this flow. */
+    Flow *low = flow_alloc(&peer);
+    Flow *middle = flow_alloc(&peer);
+    Flow *f = flow_alloc(&peer);
+    if (!low || !middle || !f)
+        goto out;
+    low->fd = middle->fd = -1;
+    flow_free(middle);
+    flow_free(low);
+    f->fd = server;
+    server = -1;     /* owned by f */
+    f->ns_idx = ns_flow_ref(g_conn);
+    set_flow_state(f, ST_ESTABLISHED);
+
+    /* Simulate bytes left over after CONNECT. Queue more than a send
+     * window, then append different bytes via the socket and half-close. */
+    size_t sent = g_total / 2 < 300001u ? g_total / 2 : 300001u;
+    size_t received = 0;
+    buf_put(&f->input, pattern, sent);
+    bool shut = false;
+    uint64_t start = now_ms();
+    uint64_t deadline = start + 15000u + g_total / 50000u;
+    while (now_ms() < deadline) {
+        const TxItem *it;
+        while ((it = ns_tx_peek(&g_ns)) != NULL) {
+            peer_feed(ns_tx_item_buf(it) + 8, ns_tx_item_len(it) - 8);
+            ns_tx_pop(&g_ns);
+        }
+        ns_tx_kick(&g_ns);
+        if (sent < g_total) {
+            size_t left = g_total - sent;
+            size_t take = left < NS_SEND_BATCH ? left : NS_SEND_BATCH;
+            ssize_t n = port_send(client, pattern + sent, take, 0);
+            if (n > 0)
+                sent += (size_t)n;
+            else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK &&
+                                errno != EINTR))
+                break;
+        }
+        if (!shut && sent == g_total) {
+            if (port_shutdown(client, 1) < 0)     /* SHUT_WR / SD_SEND */
+                break;
+            shut = true;
+        }
+        TcpConn *c = ns_conn(&g_ns, g_conn);
+        if (g_established)
+            service_local_inputs(g_flows);
+        if (c->rxq.len) {
+            if (c->rxq.len > g_total - received ||
+                memcmp(c->rxq.data, pattern + received, c->rxq.len) != 0)
+                break;
+            received += c->rxq.len;
+            buf_clear(&c->rxq);
+        }
+        ns_tick(&g_ns, now_ms());
+        if (received == g_total && f->local_eof && c->state == NS_CLOSED) {
+            rc = 0;
+            break;
+        }
+    }
+    fprintf(stderr, "socket upload: %zu/%zu echoed, local EOF %d\n",
+            received, g_total, (int)f->local_eof);
+    uint64_t elapsed = now_ms() - start;
+    if (rc == 0 && elapsed > 0)
+        printf("socket echo: %.1f MB/s (%zu verified bytes in %llu ms)\n",
+               (double)received / (double)elapsed / 1000.0, received,
+               (unsigned long long)elapsed);
+    flow_free(f);
+    if (g_flow_end != 0 || g_flow_len != 0)
+        rc = 1;
+out:
+    free(g_flows);
+    g_flows = NULL;
+    if (server >= 0)
+        port_close(server);
+    if (client >= 0)
+        port_close(client);
+    return rc;
+}
+
+int main(int argc, char **argv)
+{
+    bool socket_case = argc == 2 && strcmp(argv[1], "--socket") == 0;
+    if (argc != 1 && !socket_case) {
+        fprintf(stderr, "usage: %s [--socket]\n", argv[0]);
+        return 2;
+    }
     g_reorder = getenv("IWAN_TEST_REORDER") != NULL;
     g_drop_once = getenv("IWAN_TEST_DROP_ONCE") != NULL;
     g_ipv6 = getenv("IWAN_TEST_IPV6") != NULL;
@@ -318,15 +439,31 @@ int main(void)
         }
     }
 
+    if (socket_case) {
+        if (!g_bench)
+            g_total = 2u * 1024u * 1024u + 173u;
+        g_bench = 0;       /* never skip a byte check for this regression */
+    }
+
     uint8_t *pattern = malloc(g_total);
     if (pattern == NULL) {
         fprintf(stderr, "FAIL: malloc(%llu)\n", (unsigned long long)g_total);
         return 1;
     }
-    for (size_t i = 0; i < g_total; i++)
-        pattern[i] = (uint8_t)((i * 7u + 13u) & 0xffu);
+    /* A repeated 256-byte pattern cannot catch many dropped/duplicated
+     * intervals. Use a reproducible stream, not a timing-dependent seed. */
+    uint32_t state = 0x4357414eu;
+    for (size_t i = 0; i < g_total; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        pattern[i] = (uint8_t)state;
+    }
 
-    ns_init(&g_ns, CLIENT_IP, SERVER_IP, 1500);
+    if (!ns_init(&g_ns, CLIENT_IP, SERVER_IP, 1500)) {
+        free(pattern);
+        return 1;
+    }
     ns_set_outer(&g_ns, (const uint8_t[8]){0}, (const uint8_t[8]){0});
 
     if (g_ipv6) {
@@ -340,6 +477,12 @@ int main(void)
         fprintf(stderr, "FAIL: ns_connect\n");
         free(pattern);
         return 1;
+    }
+
+    if (socket_case) {
+        int rc = run_socket_case(pattern);
+        free(pattern);
+        return rc;
     }
 
     size_t sent = 0, received = 0;
