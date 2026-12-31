@@ -1386,13 +1386,36 @@ static int socks_reauth_tunnel(SocksConfig *cfg)
         return -1;
     uint32_t old_ip = cfg->inner_ip, old_gw = cfg->gateway;
     int old_mtu = cfg->mtu;
+    /* Do not publish the callback's new session fields before the
+     * replacement socket is usable. In particular, a nonblock failure
+     * must not leave the old fd paired with a new sid/token/header. */
+    SocksConfig staged = *cfg;
     int newfd = -1;
-    if (cfg->reauth(cfg->reauth_ud, cfg, &newfd) != 0 || newfd < 0) {
+    if (cfg->reauth(cfg->reauth_ud, &staged, &newfd) != 0 || newfd < 0) {
         cfg->reauth_at = now_ms() + SOCKS_KEEPALIVE_MS;
         log_err("SOCKS: tunnel re-auth failed; retrying in %us",
                 SOCKS_KEEPALIVE_MS / 1000);
         return -1;
     }
+    /* authenticate_ex returns a blocking UDP socket. Prepare it before
+     * touching live state, including the old DNS generation and tx queue. */
+    if (port_set_nonblock(newfd, true) != 0) {
+        log_err("SOCKS5: set nonblock on re-auth socket: %s; retrying in %us",
+                strerror(errno), SOCKS_KEEPALIVE_MS / 1000);
+        port_close(newfd);
+        cfg->reauth_at = now_ms() + SOCKS_KEEPALIVE_MS;
+        return -1;
+    }
+    /* Publish only session-derived fields; DNS workers may concurrently
+     * read the unchanged listener/options fields through g_socks_cfg. */
+    cfg->inner_ip = staged.inner_ip;
+    cfg->gateway = staged.gateway;
+    cfg->mtu = staged.mtu;
+    cfg->sid = staged.sid;
+    cfg->token = staged.token;
+    cfg->encryption = staged.encryption;
+    memcpy(cfg->xor_key, staged.xor_key, sizeof cfg->xor_key);
+    memcpy(cfg->dns, staged.dns, sizeof cfg->dns);
     cfg->last_rx = now_ms();
     cfg->ka_fail = 0;
     cfg->reauth_at = 0;
@@ -1492,31 +1515,9 @@ static void socks_reauth_swap(int *sockfd, int nfd, SocksConfig *cfg)
      * EMSGSIZE + throughput loss (and the M11 re-probe never sees it). */
     cfg->gso_ok = 0;   /* socks.h semantics: 0 = untried */
     cfg->gso_mss = 0;
-    /* R38-C3-2: run_socks sets the INITIAL session fd non-blocking exactly
-     * once (run_socks, "set nonblock on session socket"), but the fd a
-     * re-auth hands back comes straight from authenticate_ex -> udp_connect,
-     * which leaves it BLOCKING with SO_SNDTIMEO/SO_RCVTIMEO = 3 s. Installing
-     * that fd here would silently defeat the whole drain design: a congested
-     * uplink makes sendmmsg() sleep in the kernel for the full 3 s instead of
-     * returning EAGAIN, stalling this single event loop (accept, every flow,
-     * keepalive, DNS results) and, via the DNS worker's send under
-     * g_dns_wait_mu, blocking the receive path too. Same fix as proxy.c's
-     * run_pump applies to every session socket.
-     *
-     * Rollback (same ownership rule as the nfd < 0 early return above): the
-     * new fd is closed HERE, *sockfd/g_sockfd keep the OLD — still
-     * non-blocking — socket, and nothing in cfg points at the closed fd, so
-     * run_socks teardown still closes exactly one fd and the callers' `nfd`
-     * bookkeeping (which tests socks_reauth_tunnel's return, not this swap)
-     * stays valid. cfg->gso_ok/gso_mss above are merely back to "untried"
-     * for the old socket and the next batch re-probes it. The next attempt
-     * is failure-driven (stale watchdog / keepalive-fail / CLOSE path), not
-     * the reauth_at schedule: a SUCCESSFUL tunnel clears reauth_at to 0. */
-    if (port_set_nonblock(nfd, true) != 0) {
-        log_err("SOCKS5: set nonblock on re-auth socket: %s", strerror(errno));
-        port_close(nfd);
-        return;
-    }
+    /* socks_reauth_tunnel has already configured the new fd nonblocking;
+     * no fallible socket initialization remains after publishing its
+     * session fields. */
     port_close(*sockfd);
     *sockfd = nfd;
     g_sockfd = nfd;

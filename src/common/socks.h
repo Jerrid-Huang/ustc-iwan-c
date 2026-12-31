@@ -16,11 +16,12 @@ typedef struct SocksConfig SocksConfig;
 /* In-place tunnel re-auth, called by run_socks when the session must be
  * re-established (downlink-silence watchdog, keepalive failures, server
  * CLOSE). The callback authenticates a NEW session and refreshes every
- * session-derived field of cfg (sid/token/inner_ip/gateway/mtu/dns; the
- * xor_key usually stays identical — it derives from the same
- * credentials). On success it returns 0 with *out_fd = the new UDP
- * socket (run_socks closes the old one). Returns -1 on failure:
- * run_socks keeps the old socket and retries later.
+ * session-derived field of a staging copy of cfg (sid/token/inner_ip/
+ * gateway/mtu/dns/encryption; the xor_key usually stays identical — it
+ * derives from the same credentials). On success it returns 0 with
+ * *out_fd = the new UDP socket (run_socks configures it before publishing
+ * the new session, then closes the old socket). Returns -1 on failure:
+ * run_socks keeps the old socket/session fields and retries later.
  *
  * The SOCKS listener, the accepted client flows and the userspace inner
  * TCP state (lwIP) are NOT touched by the re-auth: the tunnel is only
