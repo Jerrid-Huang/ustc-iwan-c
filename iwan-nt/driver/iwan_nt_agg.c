@@ -265,7 +265,7 @@ RouteScore(IWAN_NT_SCHED *S, uint32_t Route, uint64_t NowMs, int High)
     uint64_t rate, inflight;
 
     if (rtt == 0u)
-        return UINT64_MAX;
+        return 0xffffffffffffffffull;
     if (High != 0) {
         rate = RouteRateBps(S, Route, NowMs);
         if (rate == 0u)
@@ -285,7 +285,7 @@ RouteScore(IWAN_NT_SCHED *S, uint32_t Route, uint64_t NowMs, int High)
 static int
 PickEcf(IWAN_NT_SCHED *S, uint64_t NowMs)
 {
-    uint64_t totalOut = 0u, bestScore = UINT64_MAX;
+    uint64_t totalOut = 0u, bestScore = 0xffffffffffffffffull;
     uint32_t active = 0u, i;
     int high, best = -1;
 
