@@ -317,7 +317,6 @@ int     port_sendmmsg(int fd, struct mmsghdr *msgvec, unsigned vlen,
                       int flags);
 int     port_recvmmsg(int fd, struct mmsghdr *msgvec, unsigned vlen,
                       int flags, struct timespec *timeout);
-ssize_t port_readv(int fd, const struct iovec *iov, int iovcnt);
 ssize_t port_writev(int fd, const struct iovec *iov, int iovcnt);
 
 /* ------------------------- socket setup ---------------------------- */
@@ -431,8 +430,6 @@ static inline int port_recvmmsg(int fd, struct mmsghdr *msgvec,
     return recvmmsg(fd, msgvec, vlen, flags, timeout);
 #  endif
 }
-static inline ssize_t port_readv(int fd, const struct iovec *iov, int iovcnt)
-{ return readv(fd, iov, iovcnt); }
 static inline ssize_t port_writev(int fd, const struct iovec *iov, int iovcnt)
 { return writev(fd, iov, iovcnt); }
 static inline int port_socket(int domain, int type, int protocol)

@@ -51,7 +51,7 @@ jobs:
           sudo apt-get install -y clang libssl-dev linux-libc-dev
 
       - name: Configure
-        run: cmake -B build -DCMAKE_C_COMPILER=${{ matrix.cc }} -DIWAN_WERROR=ON -DIWAN_STRICT=ON
+        run: cmake -B build -DCMAKE_C_COMPILER=${{ matrix.cc }} -DIWAN_WERROR=ON -DIWAN_STRICT=ON -DBUILD_TESTING=ON
 
       - name: Build (${{ matrix.cc }})
         run: |
@@ -99,6 +99,11 @@ jobs:
             echo "::error::incremental build emitted errors or warnings"
             exit 1
           fi
+
+      - name: Rootless SOCKS upload and half-close (${{ matrix.cc }})
+        env:
+          IWAN_TEST_BENCH_BYTES: '33554605'   # also log non-gating MB/s
+        run: cmake --build build --target check-socks-upload
 
       - name: Smoke test
         run: |
@@ -196,7 +201,7 @@ jobs:
           python3 tests/relay_socks_harness.py
 
       # Root-free data-plane test: the lwIP bridge uploads a pattern through
-      # the readv/commit path against an in-process fake TCP peer and verifies
+      # the upload path against an in-process fake TCP peer and verifies
       # the echo byte-for-byte, in three modes: in-order, out-of-order
       # injection (OOS reassembly), and drop-once (RTO retransmit recovery).
       # Each runs over inner IPv4 and inner IPv6 (IWAN_TEST_IPV6=1; the
@@ -205,6 +210,13 @@ jobs:
       # reconciliation under the sanitizers.
       - name: lwIP data-path test (ASan+UBSan)
         run: |
+          ./bin/lwip_data_harness --socket
+          IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1 ./bin/lwip_data_harness --socket
+          ./bin/lwip_data_harness --lifetime
+          IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --lifetime
+          ./bin/lwip_data_harness --connect-reply
+          IWAN_TEST_IPV6=1 IWAN_TEST_BANNER=1 ./bin/lwip_data_harness --connect-reply
+          IWAN_TEST_HTTP=1 IWAN_TEST_BANNER=1 ./bin/lwip_data_harness --connect-reply
           ./bin/lwip_data_harness
           IWAN_TEST_REORDER=1 ./bin/lwip_data_harness
           IWAN_TEST_DROP_ONCE=1 ./bin/lwip_data_harness
@@ -233,6 +245,7 @@ jobs:
           trap 'kill $SRV $CLI 2>/dev/null || true' EXIT
           sleep 1.5
           python3 tests/socks_ipv6_e2e.py
+          python3 tests/bench_socks_upload.py --port 11081 --bytes 1048749 --rounds 1 --rtts 5
           kill $CLI 2>/dev/null || true
 
       # Multi-connection fairness smoke: N concurrent uploads must all
@@ -242,6 +255,7 @@ jobs:
         run: |
           ./bin/lwip_fairness_harness
           IWAN_TEST_CONNS=4 ./bin/lwip_fairness_harness
+          IWAN_TEST_CONNS=16 ./bin/lwip_fairness_harness
 
   # Fully static musl binaries for every common Linux architecture:
   # zero glibc dependency, run on any Linux of that arch. The BPF
@@ -570,6 +584,18 @@ jobs:
           python3 tests/socks_handshake.py --harness /tmp/harness-wine.sh \
             --token review-token
 
+      # Separate test-only artifact: never add harnesses to a release zip.
+      - name: Upload native Windows regression binaries
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-socks-upload-windows-x64
+          path: |
+            bin/lwip_data_harness.exe
+            bin/lwip_fairness_harness.exe
+          retention-days: 3
+          if-no-files-found: error
+
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -579,6 +605,50 @@ jobs:
             bin/iwan-client-oidc.exe
             build-${{ matrix.arch }}.log
           if-no-files-found: error
+
+  # Wine covers the cross-built clients; this job exercises actual Winsock.
+  # Reuse the exact static binaries just built rather than rebuild OpenSSL.
+  windows-upload:
+    needs: win-cross
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      IWAN_TEST_BENCH_BYTES: '33554605'
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        with:
+          name: test-socks-upload-windows-x64
+      - name: IPv4 socket transfer and half-close
+        run: .\lwip_data_harness.exe --socket
+      - name: IPv6 socket transfer with reordered echo
+        env:
+          IWAN_TEST_IPV6: '1'
+          IWAN_TEST_REORDER: '1'
+        run: .\lwip_data_harness.exe --socket
+      - name: PCB lifetime (IPv4)
+        run: .\lwip_data_harness.exe --lifetime
+      - name: PCB lifetime (IPv6)
+        env:
+          IWAN_TEST_IPV6: '1'
+        run: .\lwip_data_harness.exe --lifetime
+      - name: SOCKS CONNECT reply
+        run: .\lwip_data_harness.exe --connect-reply
+      - name: IPv6 CONNECT and early banner
+        env:
+          IWAN_TEST_IPV6: '1'
+          IWAN_TEST_BANNER: '1'
+        run: .\lwip_data_harness.exe --connect-reply
+      - name: HTTP CONNECT and early banner
+        env:
+          IWAN_TEST_HTTP: '1'
+          IWAN_TEST_BANNER: '1'
+        run: .\lwip_data_harness.exe --connect-reply
+      - name: Concurrent flows
+        env:
+          IWAN_TEST_CONNS: '16'
+        run: .\lwip_fairness_harness.exe
 
   # Windows ARM64: OpenSSL has no mingw-aarch64 Configure target, so the
   # toolchain is llvm-mingw (clang) and the OpenSSL sysroot is the
@@ -668,15 +738,10 @@ jobs:
           if-no-files-found: error
 
   # macOS native client builds (no server: iwan-server is Linux-only).
-  # Both architectures on one runner type: as of 2026 GitHub's macos-14
-  # label resolves to an Apple Silicon runner, so x86_64 is
-  # cross-compiled. Each arch builds its own static no-shared OpenSSL
-  # from source (darwin64-<arch>-cc) — no Homebrew dependency, so the
-  # release zips run on a stock macOS. Wire smoke is skipped: no
-  # iwan-server binary exists on macOS — the TUN/route paths (utun +
-  # ifconfig/route) need root and are validated on real Macs by users.
+  # Run each binary on its native architecture; keep the deployment target
+  # and statically linked release OpenSSL unchanged.
   macos:
-    runs-on: macos-14
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     concurrency:
@@ -685,7 +750,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, arm64]
+        include:
+          - arch: x86_64
+            runner: macos-15-intel
+          - arch: arm64
+            runner: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
 
@@ -803,6 +872,11 @@ jobs:
         run: |
           python3 tests/socks_handshake.py
           python3 tests/socks_handshake.py --token review-token
+
+      - name: Rootless SOCKS upload and half-close (${{ matrix.arch }})
+        env:
+          IWAN_TEST_BENCH_BYTES: '33554605'
+        run: cmake --build build --target check-socks-upload
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

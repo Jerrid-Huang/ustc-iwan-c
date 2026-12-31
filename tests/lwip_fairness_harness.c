@@ -171,9 +171,17 @@ int main(void)
         }
     }
 
-    static uint8_t pattern[PER_CONN];
-    for (size_t i = 0; i < sizeof pattern; i++)
-        pattern[i] = (uint8_t)((i * 7u + 13u) & 0xffu);
+    static uint8_t pattern[MAX_CONNS][PER_CONN];
+    for (int i = 0; i < g_nconns; i++) {
+        uint32_t rng = UINT32_C(0x3fa82a7b) + (uint32_t)i;
+        for (size_t j = 0; j < PER_CONN; j++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            pattern[i][j] = (uint8_t)rng;
+        }
+        ns_flow_ref(g_conns[i]);
+    }
 
     size_t sent[MAX_CONNS] = {0}, recv[MAX_CONNS] = {0};
     int done[MAX_CONNS] = {0};
@@ -197,24 +205,19 @@ int main(void)
             int est = c && c->state == NS_ESTABLISHED;
             /* upload */
             if (est && sent[i] < PER_CONN) {
-                struct iovec iov[4];
-                int nv = ns_send_reservev(&g_ns, g_conns[i], iov, 4);
-                if (nv > 0) {
-                    size_t took = 0, want = PER_CONN - sent[i];
-                    for (int k = 0; k < nv && took < want; k++) {
-                        size_t take = want - took < iov[k].iov_len
-                                          ? want - took : iov[k].iov_len;
-                        memcpy(iov[k].iov_base,
-                               pattern + ((sent[i] + took) % PER_CONN), take);
-                        ns_send_commit(&g_ns, g_conns[i], take);
-                        took += take;
-                    }
-                    sent[i] += took;
-                }
+                size_t want = PER_CONN - sent[i];
+                if (want > 4 * 1460u)
+                    want = 4 * 1460u;
+                sent[i] += ns_send(&g_ns, g_conns[i], pattern[i] + sent[i], want);
             }
             /* drain rxq */
             if (c)
                 while (c->rxq.len > 0) {
+                    if (c->rxq.len > PER_CONN - recv[i] ||
+                        memcmp(c->rxq.data, pattern[i] + recv[i], c->rxq.len) != 0) {
+                        fprintf(stderr, "FAIL: echo mismatch on conn %d\n", i);
+                        return 1;
+                    }
                     recv[i] += c->rxq.len;
                     buf_clear(&c->rxq);
                 }
@@ -222,7 +225,7 @@ int main(void)
                 c->state != NS_CLOSED && c->state != NS_FIN_WAIT) {
                 ns_close(&g_ns, g_conns[i]);
             }
-            if (recv[i] >= PER_CONN)
+            if (recv[i] == PER_CONN && c && c->state == NS_CLOSED)
                 done[i] = 1;
             if (!done[i])
                 all_done = 0;
@@ -244,13 +247,15 @@ int main(void)
             g_nconns, (unsigned long long)mn, (unsigned long long)mx);
 
     for (int i = 0; i < g_nconns; i++) {
-        if (recv[i] != PER_CONN) {
+        if (recv[i] != PER_CONN || !done[i]) {
             fprintf(stderr, "FAIL: conn %d received %llu / %d\n", i,
                     (unsigned long long)recv[i], PER_CONN);
             return 1;
         }
     }
-    printf("PASS: %d conns x %d bytes, min=%llu max=%llu\n",
+    printf("PASS: %d conns x %d verified bytes and FIN, min=%llu max=%llu\n",
            g_nconns, PER_CONN, (unsigned long long)mn, (unsigned long long)mx);
+    for (int i = 0; i < g_nconns; i++)
+        ns_flow_unref(g_conns[i]);
     return 0;
 }

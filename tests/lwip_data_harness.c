@@ -6,13 +6,14 @@
  * established). This harness exercises the real data plane: a minimal
  * in-process "fake TCP peer" terminates the bridge's connection and echoes
  * every uploaded segment back, while the bridge uploads a known pattern via
- * ns_send_reservev/ns_send_commit (the exact readv path socks_flow.c uses)
+ * ns_send (the same copy/short-write path socks_flow.c uses)
  * and drains ns_conn(idx)->rxq to verify the echo byte-for-byte.
  *
  * Inner topology: client 198.18.0.2 -> peer 198.18.0.1:12345, plaintext
  * (zeroed outer header, no XOR), MTU 1500.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,8 +21,9 @@
 #include "common.h"
 #include "ipv4.h"
 #include "protocol.h"
-#include "tcpstack.h"
+#include "socks_internal.h"
 #include "util.h"
+#include "lwip/tcp.h"
 
 #define CLIENT_IP   0xC6120002u   /* 198.18.0.2 */
 #define SERVER_IP   0xC6120001u   /* 198.18.0.1 */
@@ -45,7 +47,6 @@ static const uint8_t PEER_IP6[16] = {
     0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1  /* 2001:db8::1 */
 };
 
-static Netstack g_ns;
 static int g_conn = -1;
 
 /* ---- fake peer state ---- */
@@ -289,8 +290,289 @@ static void peer_feed(const uint8_t *pkt, size_t n)
     }
 }
 
-int main(void)
+/* The normal fixture below tests the bridge in isolation. --socket also
+ * drives the production flow reader over a real TCP socket (including
+ * Winsock); the fake peer and all socket traffic stay on this machine. */
+static int loopback_pair(int *client, int *server)
 {
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t alen = sizeof a;
+    int listener = port_socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0)
+        return -1;
+    int ok = port_bind(listener, (struct sockaddr *)&a, sizeof a) == 0 &&
+             port_listen(listener, 1) == 0 &&
+             getsockname(PORT_FD_ARG(listener), (struct sockaddr *)&a, &alen) == 0 &&
+             (*client = port_socket(AF_INET, SOCK_STREAM, 0)) >= 0 &&
+             port_connect(*client, (struct sockaddr *)&a, sizeof a) == 0 &&
+             (*server = port_accept(listener, NULL, NULL)) >= 0 &&
+             port_set_nonblock(*client, true) == 0 &&
+             port_set_nonblock(*server, true) == 0;
+    port_close(listener);
+    return ok ? 0 : -1;
+}
+
+static int run_socket_case(const uint8_t *pattern)
+{
+    struct sockaddr_in peer = {0};
+    int client = -1, server = -1, rc = 1;
+    port_socket_init();
+    if (loopback_pair(&client, &server) < 0)
+        goto out;
+    g_flows = calloc(MAX_FLOWS, sizeof *g_flows);
+    if (!g_flows)
+        goto out;
+
+    /* Leave the only live flow above two empty slots: a scan bounded by
+     * the live COUNT instead of the last live INDEX will skip this flow. */
+    Flow *low = flow_alloc(&peer);
+    Flow *middle = flow_alloc(&peer);
+    Flow *f = flow_alloc(&peer);
+    if (!low || !middle || !f)
+        goto out;
+    low->fd = middle->fd = -1;
+    flow_free(middle);
+    flow_free(low);
+    f->fd = server;
+    server = -1;     /* owned by f */
+    f->ns_idx = ns_flow_ref(g_conn);
+    set_flow_state(f, ST_ESTABLISHED);
+
+    /* Simulate bytes left over after CONNECT. Queue more than a send
+     * window, then append different bytes via the socket and half-close. */
+    size_t sent = g_total / 2 < 300001u ? g_total / 2 : 300001u;
+    size_t received = 0;
+    buf_put(&f->input, pattern, sent);
+    bool shut = false;
+    uint64_t start = now_ms();
+    uint64_t deadline = start + 15000u + g_total / 50000u;
+    while (now_ms() < deadline) {
+        const TxItem *it;
+        while ((it = ns_tx_peek(&g_ns)) != NULL) {
+            peer_feed(ns_tx_item_buf(it) + 8, ns_tx_item_len(it) - 8);
+            ns_tx_pop(&g_ns);
+        }
+        ns_tx_kick(&g_ns);
+        if (sent < g_total) {
+            size_t left = g_total - sent;
+            size_t take = left < NS_SEND_BATCH ? left : NS_SEND_BATCH;
+            ssize_t n = port_send(client, pattern + sent, take, 0);
+            if (n > 0)
+                sent += (size_t)n;
+            else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK &&
+                                errno != EINTR))
+                break;
+        }
+        if (!shut && sent == g_total) {
+            if (port_shutdown(client, 1) < 0)     /* SHUT_WR / SD_SEND */
+                break;
+            shut = true;
+        }
+        TcpConn *c = ns_conn(&g_ns, g_conn);
+        if (g_established)
+            service_local_inputs(g_flows);
+        if (c->rxq.len) {
+            if (c->rxq.len > g_total - received ||
+                memcmp(c->rxq.data, pattern + received, c->rxq.len) != 0)
+                break;
+            received += c->rxq.len;
+            buf_clear(&c->rxq);
+        }
+        ns_tick(&g_ns, now_ms());
+        if (received == g_total && f->local_eof && c->state == NS_CLOSED) {
+            rc = 0;
+            break;
+        }
+    }
+    fprintf(stderr, "socket upload: %zu/%zu echoed, local EOF %d\n",
+            received, g_total, (int)f->local_eof);
+    uint64_t elapsed = now_ms() - start;
+    if (rc == 0 && elapsed > 0)
+        printf("socket echo: %.1f MB/s (%zu verified bytes in %llu ms)\n",
+               (double)received / (double)elapsed / 1000.0, received,
+               (unsigned long long)elapsed);
+    flow_free(f);
+    if (g_flow_end != 0 || g_flow_len != 0)
+        rc = 1;
+out:
+    free(g_flows);
+    g_flows = NULL;
+    if (server >= 0)
+        port_close(server);
+    if (client >= 0)
+        port_close(client);
+    return rc;
+}
+
+/* A fake peer has just established a real local flow. Verify the exact
+ * success reply, including early inner data before the next output pass:
+ * the normal drain must preserve reply-before-banner order. */
+static int check_connect_reply(void)
+{
+    int client = -1, server = -1;
+    int rc = 1;
+    struct sockaddr_in peer = {0};
+    port_socket_init();
+    if (loopback_pair(&client, &server) < 0)
+        goto out;
+    g_flows = calloc(MAX_FLOWS, sizeof *g_flows);
+    if (!g_flows)
+        goto out;
+    Flow *f = flow_alloc(&peer);
+    if (!f)
+        goto out;
+    f->fd = server;
+    server = -1;
+    f->ns_idx = ns_flow_ref(g_conn);
+    f->lport = CLIENT_PORT;
+    f->target_af = g_ipv6 ? 6 : 4;
+    f->http_mode = f->http_connect = getenv("IWAN_TEST_HTTP") != NULL;
+    set_flow_state(f, ST_CONNECTING);
+
+    const TxItem *it;
+    while ((it = ns_tx_peek(&g_ns)) != NULL) {
+        peer_feed(ns_tx_item_buf(it) + 8, ns_tx_item_len(it) - 8);
+        ns_tx_pop(&g_ns);
+    }
+
+    static const uint8_t banner[] = "server banner";
+    bool early = getenv("IWAN_TEST_BANNER") != NULL;
+    if (early)
+        peer_reply(g_server_seq, g_client_seq, 0x18, banner,
+                   sizeof banner - 1, 0, 0);
+    TcpConn *c = ns_conn(&g_ns, g_conn);
+    if (!c || c->state != NS_ESTABLISHED ||
+        c->rxq.len != (early ? sizeof banner - 1 : 0))
+        goto free_flow;
+
+    update_tcp_states();
+    if (f->state != ST_ESTABLISHED || !f->reply_sent)
+        goto free_flow;
+    service_local_outputs();
+
+    uint8_t expect[128], got[128];
+    size_t want;
+    if (f->http_mode) {
+        static const char reply[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
+        memcpy(expect, reply, sizeof reply - 1);
+        want = sizeof reply - 1;
+    } else if (g_ipv6) {
+        expect[0] = 5; expect[1] = 0; expect[2] = 0; expect[3] = 4;
+        ip6_derive_ula(CLIENT_IP, expect + 4);
+        expect[20] = (uint8_t)(CLIENT_PORT >> 8);
+        expect[21] = (uint8_t)CLIENT_PORT;
+        want = 22;
+    } else {
+        expect[0] = 5; expect[1] = 0; expect[2] = 0; expect[3] = 1;
+        u32_ip4(CLIENT_IP, expect + 4);
+        expect[8] = (uint8_t)(CLIENT_PORT >> 8);
+        expect[9] = (uint8_t)CLIENT_PORT;
+        want = 10;
+    }
+    if (early) {
+        memcpy(expect + want, banner, sizeof banner - 1);
+        want += sizeof banner - 1;
+    }
+    size_t total = 0;
+    uint64_t deadline = now_ms() + 1000u;
+    while (total < want && now_ms() < deadline) {
+        struct pollfd poll = {.fd = PORT_FD_ARG(client), .events = POLLIN};
+        if (port_poll(&poll, 1, 50) <= 0)
+            continue;
+        ssize_t n = port_recv(client, got + total, want - total, 0);
+        if (n > 0)
+            total += (size_t)n;
+        else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+            break;
+    }
+    if (total == want && memcmp(expect, got, want) == 0) {
+        puts("PASS: exact CONNECT reply and early banner ordering");
+        rc = 0;
+    }
+free_flow:
+    flow_free(f);
+out:
+    free(g_flows);
+    g_flows = NULL;
+    if (server >= 0)
+        port_close(server);
+    if (client >= 0)
+        port_close(client);
+    return rc;
+}
+
+/* TIME_WAIT pcbs do not invoke bridge_err when lwIP frees them. Exercise
+ * a stale reference when the pool entry is freed and then immediately
+ * allocated for another slot, plus synchronous callback reclamation. */
+#define LIFETIME_CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL PCB lifetime: %s\n", #cond); \
+        return 1; \
+    } \
+} while (0)
+
+static int check_lifetime(void)
+{
+    TcpConn *old = ns_conn(&g_ns, g_conn);
+    LIFETIME_CHECK(old && old->pcb && old->pcb->state == TIME_WAIT);
+    ns_flow_ref(g_conn);
+    uintptr_t previous = (uintptr_t)old->pcb;
+    tcp_abort(old->pcb);    /* TIME_WAIT: silently freed, no err callback */
+    LIFETIME_CHECK(old->pcb);
+    int next = ns_connect(&g_ns, CLIENT_PORT + 1u, SERVER_IP, SERVER_PORT);
+    TcpConn *c = ns_conn(&g_ns, next);
+    LIFETIME_CHECK(c && c->pcb && next != g_conn && old->pcb == NULL);
+    /* Fixed-size pools normally recycle this address. Independently
+     * exercise alias rejection on allocators that returned another one. */
+    if (previous != (uintptr_t)c->pcb) {
+        old->pcb = c->pcb;
+        ns_tick(&g_ns, now_ms());
+        LIFETIME_CHECK(old->pcb == NULL && c->pcb != NULL);
+    }
+    printf("silent TIME_WAIT release: pool address %s, stale slot cleared\n",
+           previous == (uintptr_t)c->pcb ? "reused" : "changed");
+
+    /* Also test the membership half of the predicate independent of
+     * identity: tcp_new() without bind/connect produces an unlisted
+     * pcb, a stand-in for unrecycled pool storage with an old arg. */
+    struct tcp_pcb *unlisted = tcp_new();
+    LIFETIME_CHECK(unlisted);
+    tcp_arg(unlisted, old);
+    old->pcb = unlisted;
+    ns_tick(&g_ns, now_ms());
+    LIFETIME_CHECK(old->pcb == NULL && tcp_close(unlisted) == ERR_OK);
+
+    /* On an active pcb the err callback runs synchronously. Its slot
+     * must remain protected until one tick and any flow unref. */
+    ns_flow_ref(next);
+    tcp_abort(c->pcb);
+    LIFETIME_CHECK(c->pcb == NULL && c->reap_pending);
+    int third = ns_connect(&g_ns, CLIENT_PORT + 2u, SERVER_IP, SERVER_PORT);
+    LIFETIME_CHECK(third >= 0 && third != g_conn && third != next);
+    ns_tick(&g_ns, now_ms());
+    ns_flow_unref(g_conn);
+    ns_flow_unref(next);
+    int reused = ns_connect(&g_ns, CLIENT_PORT + 3u, SERVER_IP, SERVER_PORT);
+    TcpConn *r = ns_conn(&g_ns, reused);
+    LIFETIME_CHECK(reused == g_conn && r && r->pcb &&
+                   r->pcb->callback_arg == r);
+    ns_abort(&g_ns, third);
+    ns_abort(&g_ns, reused);
+    puts("PASS: callback, reference, and next-round slot reuse");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    bool socket_case = argc == 2 && strcmp(argv[1], "--socket") == 0;
+    bool lifetime = argc == 2 && strcmp(argv[1], "--lifetime") == 0;
+    bool connect_reply = argc == 2 && strcmp(argv[1], "--connect-reply") == 0;
+    if (argc != 1 && !socket_case && !lifetime && !connect_reply) {
+        fprintf(stderr, "usage: %s [--socket|--lifetime|--connect-reply]\n", argv[0]);
+        return 2;
+    }
     g_reorder = getenv("IWAN_TEST_REORDER") != NULL;
     g_drop_once = getenv("IWAN_TEST_DROP_ONCE") != NULL;
     g_ipv6 = getenv("IWAN_TEST_IPV6") != NULL;
@@ -318,15 +600,35 @@ int main(void)
         }
     }
 
+    if (lifetime || connect_reply) {
+        g_total = PATTERN_LEN;
+        g_bench = 0;
+    }
+    if (socket_case) {
+        if (!g_bench)
+            g_total = 2u * 1024u * 1024u + 173u;
+        g_bench = 0;       /* never skip a byte check for this regression */
+    }
+
     uint8_t *pattern = malloc(g_total);
     if (pattern == NULL) {
         fprintf(stderr, "FAIL: malloc(%llu)\n", (unsigned long long)g_total);
         return 1;
     }
-    for (size_t i = 0; i < g_total; i++)
-        pattern[i] = (uint8_t)((i * 7u + 13u) & 0xffu);
+    /* A repeated 256-byte pattern cannot catch many dropped/duplicated
+     * intervals. Use a reproducible stream, not a timing-dependent seed. */
+    uint32_t state = 0x4357414eu;
+    for (size_t i = 0; i < g_total; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        pattern[i] = (uint8_t)state;
+    }
 
-    ns_init(&g_ns, CLIENT_IP, SERVER_IP, 1500);
+    if (!ns_init(&g_ns, CLIENT_IP, SERVER_IP, 1500)) {
+        free(pattern);
+        return 1;
+    }
     ns_set_outer(&g_ns, (const uint8_t[8]){0}, (const uint8_t[8]){0});
 
     if (g_ipv6) {
@@ -342,6 +644,19 @@ int main(void)
         return 1;
     }
 
+    if (connect_reply) {
+        int rc = check_connect_reply();
+        free(pattern);
+        return rc;
+    }
+    if (socket_case) {
+        int rc = run_socket_case(pattern);
+        free(pattern);
+        return rc;
+    }
+
+    if (lifetime)
+        ns_flow_ref(g_conn);
     size_t sent = 0, received = 0;
     int upload_done = 0, fin_sent = 0;
     uint64_t t0 = now_ms();
@@ -362,21 +677,13 @@ int main(void)
         TcpConn *c = ns_conn(&g_ns, g_conn);
         int established = c && c->state == NS_ESTABLISHED;
 
-        /* 2. upload the pattern in reservev+commit chunks (the readv path) */
+        /* 2. Keep the original four-MSS fixture workload, but only count
+         * what tcp_write actually accepted. */
         if (established && !upload_done) {
-            struct iovec iov[4];
-            int nv = ns_send_reservev(&g_ns, g_conn, iov, 4);
-            if (nv > 0) {
-                size_t took = 0, want = g_total - sent;
-                for (int k = 0; k < nv && took < want; k++) {
-                    size_t take = want - took < iov[k].iov_len
-                                      ? want - took : iov[k].iov_len;
-                    memcpy(iov[k].iov_base, pattern + sent + took, take);
-                    ns_send_commit(&g_ns, g_conn, take);
-                    took += take;
-                }
-                sent += took;
-            }
+            size_t want = g_total - sent;
+            if (want > 4 * 1460u)
+                want = 4 * 1460u;
+            sent += ns_send(&g_ns, g_conn, pattern + sent, want);
             if (sent >= g_total)
                 upload_done = 1;
         }
@@ -441,5 +748,5 @@ int main(void)
         printf("PASS: echoed %llu bytes\n", (unsigned long long)received);
     }
     free(pattern);
-    return 0;
+    return lifetime ? check_lifetime() : 0;
 }

@@ -1,24 +1,15 @@
 #ifndef IWAN_LWIP_BRIDGE_H
 #define IWAN_LWIP_BRIDGE_H
 
-/*
- * lwIP bridge: presents the SAME ns_* API as netstack.h so socks.c /
- * socks_flow.c compile unchanged, but backs it with the vendored lwIP
- * (NO_SYS=1 raw API, single event-loop thread). Selected by the
- * IWAN_TCP_STACK CMake option; see tcpstack.h.
- *
- * The public surface (types + function signatures + the 3 Netstack fields
- * and 4 TcpConn fields the socks layer reads) matches the removed historical
- * netstack.h implementation, so socks.c / socks_flow.c compile unchanged.
- * Bridge-internal state (the lwIP netif, tx queue, scratch buffers) is
- * additional and never touched by the socks layer.
- */
+/* The SOCKS event loop's TCP stack, backed by the vendored lwIP (raw
+ * NO_SYS API). tcpstack.h exposes this bridge; only lwip_bridge.c
+ * includes the actual lwIP headers. */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#include "common.h"      /* buf_t, struct iovec (via port.h) */
+#include "common.h"      /* buf_t */
 
 /* Forward declarations: lwIP types are opaque here (this header must not
  * pull lwip/opt.h + lwipopts.h into the SOCKS layer, whose system socket
@@ -89,12 +80,6 @@ struct TcpConn {
                               * reconcile step calls tcp_recved for
                               * (rxq_unrecved - rxq.len): the part the socks
                               * layer already drained from rxq. */
-    uint8_t  scratch[45 * 1460]; /* zero-copy readv target (NS_SCRATCH_SLOTS
-                                 * x NS_MSS ~64KB, lwip_bridge.c);
-                                 * LOCAL_IOV_MAX (socks_flow.c) stays in
-                                 * sync: 64 conns x ~66KB ~4.2MB (was
-                                 * ~373KB) - deliberate readv batch size */
-    size_t   scratch_commit;    /* cursor: bytes committed from scratch */
     uint64_t last_poll_ms;      /* last tcp_poll callback (close liveness) */
     uint8_t  reap_pending;      /* abrupt close: defer slot reuse until
                                  * update_tcp_states has read term_reason */
@@ -135,8 +120,11 @@ int  ns_connect6(Netstack *ns, uint16_t lport, const uint8_t rip6[16],
                  uint16_t rport);
 TcpConn *ns_conn(Netstack *ns, int idx);
 void ns_dump_conn(const Netstack *ns, int idx);
-int  ns_send_reservev(Netstack *ns, int idx, struct iovec *iov, int maxn);
-int  ns_send_commit(Netstack *ns, int idx, size_t n);
+/* One read per flow at a time on the SOCKS event loop. lwIP copies data
+ * accepted by ns_send; the caller owns and must retry any unaccepted tail. */
+#define NS_SEND_BATCH (45u * 1460u)
+size_t ns_send_room(const Netstack *ns, int idx);
+size_t ns_send(Netstack *ns, int idx, const uint8_t *data, size_t len);
 void ns_close(Netstack *ns, int idx);
 void ns_abort(Netstack *ns, int idx);
 void ns_rx_packet(Netstack *ns, const uint8_t *pkt, size_t n);

@@ -174,6 +174,7 @@ void dns_session_unlock(void);
 extern _Atomic int g_sockfd;   /* session UDP socket; R20 atomic (DNS-worker readers) */
 extern SocksConfig *g_socks_cfg; /* SOCKS5 config (auth_token/allow_remote); set by run_socks */
 extern int g_flow_len;         /* active count */
+extern int g_flow_end;         /* one past the last active slot, not a count */
 extern atomic_bool g_stop;     /* shared stop flag (util.h): SIGINT/SIGTERM */
 
 /* ---- server lifecycle / event loop / VPN framing (socks.c) ---- */

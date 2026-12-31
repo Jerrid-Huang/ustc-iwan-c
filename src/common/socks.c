@@ -129,7 +129,7 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms)
         fmap[n] = NULL;
         n++;
     }
-    for (int i = 0; i < MAX_FLOWS; i++) {
+    for (int i = 0; i < g_flow_end; i++) {
         Flow *f = &g_flows[i];
         if (!f->active)
             continue;
@@ -145,7 +145,7 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms)
         /* rx_paused (netstack ring full): do NOT register POLLIN — the
          * socket stays readable, so polling it would return instantly
          * and busy-spin the loop; the next netstack tick (<=100ms)
-         * retries the reserve and clears the pause when room frees.
+         * rechecks the send window and clears the pause when room frees.
          * local_eof: the EOF/RST has already been consumed, so the
          * socket is ALSO permanently readable while nobody will ever
          * read it again (the client half-closed; upstream data keeps
@@ -200,7 +200,7 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms)
      *
      * R55-SK-1 (correction to the C3 reasoning): the claim that
      * "POLLERR/POLLHUP on a client fd ... already converge on every round
-     * (readv EOF/RST -> ST_CLOSING)" is TRUE only while the flow is still
+     * (recv EOF/RST -> ST_CLOSING)" is TRUE only while the flow is still
      * being read (POLLIN registered). The moment the read-EOF/RST path
      * moves the flow to ST_CLOSING / local_eof, wait_events registers the
      * slot with events=0 — and Linux poll reports POLLERR/POLLHUP
@@ -219,7 +219,7 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms)
      *  - POLLNVAL: close/free the flow (invariant violation, C3, kept).
      *  - POLLERR|POLLHUP while this slot's event mask has POLLIN: the flow
      *    is still in a read-consuming state — LEAVE the wake to
-     *    service_local_inputs' readv/recv, which harvests any in-flight
+     *    service_local_inputs' recv, which harvests any in-flight
      *    data (probe: unread bytes survive an RST until read) and then
      *    converges on the EOF/RST exactly as before. This is the
      *    clean-FIN data path and must stay untouched; POLLERR on the
@@ -229,7 +229,7 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms)
      *    now (wait_events skips fd<0, so the fd leaves the poll set and
      *    cannot wake us again) and converge the flow via
      *    flow_kill_dead_client (local_eof + ns_close + ST_CLOSING, the
-     *    same transition readv-EOF makes); reap_flows then collects it on
+     *    same transition recv-EOF makes); reap_flows then collects it on
      *    its normal rules.
      *  - POLLERR|POLLHUP with output/rxq still queued (POLLOUT armed):
      *    keep polling so service_local_outputs attempts the final flush —
@@ -286,7 +286,7 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms)
             }
             /* flow slot reporting POLLERR and/or POLLHUP (no POLLNVAL) */
             if (fds[i].events & POLLIN) {
-                /* flow still being read: readv/recv will harvest any
+                /* flow still being read: recv will harvest any
                  * in-flight data and converge on the error — the
                  * clean-FIN POLLIN path, untouched (R55-SK-1) */
                 continue;
@@ -295,7 +295,7 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms)
                 /* dead client + nothing left to deliver: the slot was
                  * events=0, yet poll still woke us every round on ERR/HUP
                  * — the R55-SK-1 busy spin. Close the dead fd so it
-                 * leaves the poll set, then converge like readv-EOF;
+                 * leaves the poll set, then converge like recv-EOF;
                  * reap_flows collects the flow. */
                 log_debug("[flow %lu] poll ERR/HUP on fd %d: closing dead "
                           "client (no output pending)",
@@ -338,7 +338,7 @@ void wait_events(int listener, int sockfd, int dns_evfd, int timeout_ms)
      * writing the dead fd. The error states that DO converge must stay
      * untouched: POLLERR/POLLHUP on a client fd are terminal socket
      * states that service_local_inputs/outputs already converge on
-     * every round (readv EOF/RST -> ST_CLOSING, buffered output still
+     * every round (recv EOF/RST -> ST_CLOSING, buffered output still
      * flushed), and POLLERR on the session socket is consumed by
      * receive_vpn's recvmmsg — acting on them here would risk dropping
      * f->output. Only POLLNVAL (the fd is NOT open: an invariant

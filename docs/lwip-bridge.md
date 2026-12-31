@@ -1,8 +1,7 @@
 # lwIP bridge（SOCKS5 模式用户态 TCP 栈）
 
 `src/common/lwip_bridge.c` 用 vendored 的 lwIP 2.2.1 替换了旧的 `netstack.c`，
-对 SOCKS 层暴露**完全相同**的 `ns_*` 接口（`src/common/tcpstack.h` 按
-`IWAN_TCP_STACK` 二选一分发），所以 `socks.c` / `socks_flow.c` 无需改动。
+`src/common/tcpstack.h` 现在只暴露这一套 `ns_*` 接口，客户端的 SOCKS 事件循环负责驱动它。
 
 ## 为什么换成 lwIP
 
@@ -49,10 +48,11 @@ tun2socks 场景生产验证过。
 
 ## 数据面
 
-- **上行（本地 fd → 隧道）**：`ns_send_reservev` 返回每连接 4×1460 的 scratch
-  iovec（`LOCAL_IOV_MAX` × MSS），`service_local_inputs` 的 `readv` 直接读进去，
-  `ns_send_commit` 用 `TCP_WRITE_FLAG_COPY` 喂 `tcp_write`。reserve 前检查
-  `pcb->snd_buf >= MSS`，保证 commit 的 `tcp_write` 不失败（不丢数据）。
+- **上行（本地 fd → 隧道）**：事件循环按 `ns_send_room` 提供的空间，一次
+  `recv` 最多读 65,700 字节到共享缓冲区。已有的握手后数据和上次未提交的
+  尾巴先送。`ns_send` 以 MSS 大小逐段调用 `tcp_write(TCP_WRITE_FLAG_COPY)`，
+  每个成功提交的 MSS 请求一次 `tcp_output`，保留上游输出节奏。字节窗口有空间不等于 lwIP 一定能分配到段；
+  只消费实际接受的前缀，尾部留在对应连接上，重试完成前不再读它的本地套接字。
 - **下行（隧道 → 本地 fd）**：`lwip_output_cb`（`netif->output`）把 lwIP 交出的
   完整内层 IP pbuf 套上 `[8B outer][XOR inner]`，拷进 tx 队列；`ns_rx_packet`
   把解出内层段 `pbuf_alloc(PBUF_POOL)` 后按版本喂 `ip4_input` / `ip6_input`；

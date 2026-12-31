@@ -765,26 +765,15 @@ static int https_verify_cb(int preverify_ok, X509_STORE_CTX *xctx)
 static SSL *https_ssl_new(SSL_CTX *ctx, int fd, const char *host)
 {
     SSL *ssl = SSL_new(ctx);
-    /* R54-WG4-5: SSL_set1_host matches only dNSName SAN entries (it is
-     * the X509_check_host path); an IP-literal authority — e.g. a
-     * jwks_uri or a redirect Location of the form https://x.x.x.x/… —
-     * would fail the handshake even when the peer certificate's SAN
-     * carries exactly that IP (verified on OpenSSL 3.5.5:
-     * X509_check_host("127.0.0.1")==0 vs X509_check_ip_asc(...)==1).
-     * Decision by inet_pton (strict, no octal/short forms): an IP
-     * literal configures the verify param with
-     * X509_VERIFY_PARAM_set1_ip_asc (the X509_check_ip_asc path —
-     * matches IP SANs only, never falls back to a wildcard); anything
-     * else keeps SSL_set1_host, so the dNSName path is unchanged.
-     * (There is no SSL_set1_ip_asc in OpenSSL's public SSL API; the
-     * documented equivalent is SSL_get0_param + set1_ip_asc, the same
-     * mechanism SSL_set1_host wraps for hostnames, present since
-     * OpenSSL 1.1.0.)
-     * The host is port-free on every caller path: https_url_split
-     * rejects any ':' in the authority (explicit ports unsupported),
-     * for the primary URL and for every redirect Location.  Fail
-     * closed: if the ip_asc setup itself fails the connection is
-     * refused. */
+    /* R54-WG4-5: distinguish IP literals by strict inet_pton (no octal or
+     * short forms). An IP literal must match an IP SAN, never a DNS SAN
+     * or wildcard; X509_VERIFY_PARAM_set1_ip_asc provides that check on
+     * all supported OpenSSL versions. Otherwise configure DNS hostname
+     * verification with SSL_set1_dnsname on OpenSSL 4.0+, where
+     * SSL_set1_host is deprecated, and the legacy SSL API on older
+     * versions. Both attach checks to certificate verification itself.
+     * Keep SNI and SSL_VERIFY_PEER unchanged, and fail closed if setting
+     * the expected identity fails. The URL authority is port-free. */
     struct in_addr a4;
     struct in6_addr a6;
     int is_ip = inet_pton(AF_INET, host, &a4) == 1 ||
@@ -802,9 +791,15 @@ static SSL *https_ssl_new(SSL_CTX *ctx, int fd, const char *host)
             SSL_free(ssl);
             return NULL;
         }
-    } else if (SSL_set1_host(ssl, host) != 1) {
-        SSL_free(ssl);
-        return NULL;
+    } else {
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+        if (SSL_set1_dnsname(ssl, host) != 1) {
+#else
+        if (SSL_set1_host(ssl, host) != 1) {
+#endif
+            SSL_free(ssl);
+            return NULL;
+        }
     }
     SSL_set_verify(ssl, SSL_VERIFY_PEER, https_verify_cb);
     return ssl;

@@ -175,7 +175,7 @@ string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt)
 if(UNIX AND NOT APPLE)
   # Linux-only: -D_GNU_SOURCE and FORTIFY_SOURCE are glibc/musl-isms;
   # FORTIFY_SOURCE needs optimization (silently dropped at -O0, but gcc
-  # warns). macOS (clang) gets only the stack protector below.
+  # warns). macOS uses its platform-specific flags below.
   add_compile_definitions(_GNU_SOURCE)
   add_compile_options(-fstack-protector-strong)
   if(_bt STREQUAL "RELEASE")
@@ -189,7 +189,12 @@ elseif(APPLE)
   # SYSPROTO_CONTROL/AF_SYS_CONTROL are kernel-private in the public
   # SDK and are defined locally in tun_mac.c.)
   add_compile_definitions(_DARWIN_C_SOURCE)
-  add_compile_options(-fstack-protector-strong)
+  # Apple Clang may default to -fcommon, unlike modern GCC/LLVM Clang.
+  # Large tentative globals (e.g. lwIP's multi-MiB memp pools) then let
+  # ld infer a 32 KiB common-section alignment that exceeds the arm64
+  # segment's 16 KiB alignment. Emit ordinary zero-initialized definitions
+  # instead, keeping diagnostics and the C types' alignment intact.
+  add_compile_options(-fstack-protector-strong -fno-common)
 elseif(WIN32)
   # MinGW-w64 (and MSYS2). -D_GNU_SOURCE and -fPIE are ELF-isms and
   # mingw's FORTIFY_SOURCE support is unreliable, so drop all three;
@@ -553,7 +558,7 @@ if(BUILD_TESTING)
   add_executable(socks_handshake_harness tests/socks_handshake_harness.c)
   target_link_libraries(socks_handshake_harness PRIVATE iwan_core)
   # Root-free data-plane test: the lwIP bridge uploads a pattern through the
-  # readv/commit path against an in-process fake TCP peer and verifies the
+  # upload path against an in-process fake TCP peer and verifies the
   # echo (exercises tcp_write / tcp_recv / netif output / rx). Only meaningful
   # for the lwip stack.
   add_executable(lwip_data_harness tests/lwip_data_harness.c)
@@ -562,6 +567,24 @@ if(BUILD_TESTING)
   # per-conn tx-queue fair-share gate, NS_TX_CONN_CAP).
   add_executable(lwip_fairness_harness tests/lwip_fairness_harness.c)
   target_link_libraries(lwip_fairness_harness PRIVATE iwan_core)
+  # Rootless native smoke, independent of the Linux-only "test" target.
+  # Use target paths so redirected output dirs and multi-config builds work.
+  add_custom_target(check-socks-upload
+    COMMAND "$<TARGET_FILE:lwip_data_harness>" --socket
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1
+            "$<TARGET_FILE:lwip_data_harness>" --socket
+    COMMAND "$<TARGET_FILE:lwip_data_harness>" --lifetime
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1
+            "$<TARGET_FILE:lwip_data_harness>" --lifetime
+    COMMAND "$<TARGET_FILE:lwip_data_harness>" --connect-reply
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_IPV6=1 IWAN_TEST_BANNER=1
+            "$<TARGET_FILE:lwip_data_harness>" --connect-reply
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_HTTP=1 IWAN_TEST_BANNER=1
+            "$<TARGET_FILE:lwip_data_harness>" --connect-reply
+    COMMAND "${CMAKE_COMMAND}" -E env IWAN_TEST_CONNS=16
+            "$<TARGET_FILE:lwip_fairness_harness>"
+    DEPENDS lwip_data_harness lwip_fairness_harness
+    USES_TERMINAL VERBATIM)
   # R47-FIXA-I1: relay RFC1929 auth-loop regression harness. Drives the REAL
   # relay (relay_proxy_start -> rp_conn_main -> rp_handle_socks) as a SOCKS5
   # client and asserts the pr==2 / pr==0 / counted-lockout contract — the
