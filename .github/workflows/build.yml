@@ -212,6 +212,8 @@ jobs:
         run: |
           ./bin/lwip_data_harness --socket
           IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1 ./bin/lwip_data_harness --socket
+          ./bin/lwip_data_harness --lifetime
+          IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --lifetime
           ./bin/lwip_data_harness
           IWAN_TEST_REORDER=1 ./bin/lwip_data_harness
           IWAN_TEST_DROP_ONCE=1 ./bin/lwip_data_harness
@@ -250,6 +252,7 @@ jobs:
         run: |
           ./bin/lwip_fairness_harness
           IWAN_TEST_CONNS=4 ./bin/lwip_fairness_harness
+          IWAN_TEST_CONNS=16 ./bin/lwip_fairness_harness
 
   # Fully static musl binaries for every common Linux architecture:
   # zero glibc dependency, run on any Linux of that arch. The BPF
@@ -621,7 +624,15 @@ jobs:
           IWAN_TEST_IPV6: '1'
           IWAN_TEST_REORDER: '1'
         run: .\lwip_data_harness.exe --socket
+      - name: PCB lifetime (IPv4)
+        run: .\lwip_data_harness.exe --lifetime
+      - name: PCB lifetime (IPv6)
+        env:
+          IWAN_TEST_IPV6: '1'
+        run: .\lwip_data_harness.exe --lifetime
       - name: Concurrent flows
+        env:
+          IWAN_TEST_CONNS: '16'
         run: .\lwip_fairness_harness.exe
 
   # Windows ARM64: OpenSSL has no mingw-aarch64 Configure target, so the
