@@ -563,6 +563,8 @@ if(BUILD_TESTING)
   target_link_libraries(socks_reauth_harness PRIVATE iwan_core)
   add_executable(socks_reauth_send_harness tests/socks_reauth_send_harness.c)
   target_link_libraries(socks_reauth_send_harness PRIVATE iwan_core)
+  add_executable(port_batch_harness tests/port_batch_harness.c)
+  target_link_libraries(port_batch_harness PRIVATE iwan_core)
   # Root-free data-plane test: the lwIP bridge uploads a pattern through the
   # upload path against an in-process fake TCP peer and verifies the
   # echo (exercises tcp_write / tcp_recv / netif output / rx). Only meaningful
@@ -601,8 +603,9 @@ if(BUILD_TESTING)
             "$<TARGET_FILE:lwip_fairness_harness>"
     COMMAND "$<TARGET_FILE:socks_reauth_harness>"
     COMMAND "$<TARGET_FILE:socks_reauth_send_harness>"
+    COMMAND "$<TARGET_FILE:port_batch_harness>"
     DEPENDS lwip_data_harness lwip_fairness_harness socks_reauth_harness
-            socks_reauth_send_harness
+            socks_reauth_send_harness port_batch_harness
     USES_TERMINAL VERBATIM)
   # R47-FIXA-I1: relay RFC1929 auth-loop regression harness. Drives the REAL
   # relay (relay_proxy_start -> rp_conn_main -> rp_handle_socks) as a SOCKS5
@@ -669,7 +672,7 @@ if(IWAN_STRICT)
   endif()
   foreach(_tgt iwan_core iwan_oidc iwan-client iwan-client-oidc iwan-server
                socks_handshake_harness socks_reauth_harness socks_reauth_send_harness lwip_data_harness lwip_fairness_harness
-               relay_socks_harness)
+               relay_socks_harness port_batch_harness)
     if(TARGET ${_tgt})
       target_compile_options(${_tgt} PRIVATE ${_iwan_strict_flags})
     endif()

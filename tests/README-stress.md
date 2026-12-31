@@ -56,3 +56,23 @@ aborts loudly instead.
   `events=0` slot would spin until the 30 s reap. It cannot be reproduced here
   (Wine's `WSAPoll` inherits Linux semantics); it needs a real Windows/macOS
   host.
+
+## Portable local datagram batching check
+
+```bash
+cmake -B build -DBUILD_TESTING=ON
+cmake --build build --target port_batch_harness
+./bin/port_batch_harness       # bin/port_batch_harness.exe on Windows
+```
+
+This rootless check binds only an ephemeral loopback UDP socket. It verifies
+empty nonblocking batches, partial receives, mixed scatter/gather datagram
+boundaries, truncation and descriptor reuse, then checks repeated 1/8/32-message
+batches byte-for-byte. It is also part of `check-socks-upload` and the native
+Windows regression jobs.
+
+The printed MB/s and empty-receive ns/call are **non-gating mechanism
+measurements** for the platform wrappers, not tunnel bandwidth or Internet
+latency. Compare them only across matched runs on the same host. The flags=0
+case intentionally uses an already-configured nonblocking socket; it is not a
+recommendation to omit `MSG_DONTWAIT` on arbitrary sockets.
