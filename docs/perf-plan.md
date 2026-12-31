@@ -23,7 +23,7 @@
 | C4 prof 计数器门控 | `af7308a` | g_pump_prof_on 一次性解析，add/fetch_add 全部门控 |
 | C1 GSO 迟滞闩锁 | `af7308a` | 连续 IWAN_GSO_HYST=8 才重 arm；send_ctrl 清后恢复原 mss |
 | C2(有界) TUN 写预算 | `af7308a` | max_ms=0 → PUMP_SEND_RETRY_MS=5ms；writev 批量不可行（TUN 一次一帧） |
-| B2 readv 聚合 64KB | `af7308a` | 45×1460，每 256KB 上传轮次 ~45→~4 |
+| B2 readv 聚合 64KB | `af7308a` | 45×1460，每 256KB 上传轮次 ~45→~4；现已改用同批量的连续 recv，见下文 |
 | E2 Happy Eyeballs | `af7308a` | v4/v6 双 lane 并行竞速（简化版） |
 | E4 SSL_CTX 缓存 | `af7308a` | 按 CA 模式缓存两枚，登录路径复用 |
 | F LTO 选项 | `af7308a` | IWAN_LTO 默认 OFF，-flto=auto 已验证 |
@@ -49,7 +49,7 @@
 | D1/D2 | Windows：pump_win_single 批量 WSASend + SIO_UDP_NETSEGMENT；wintun ReceivePacket 攒批 | Windows 吞吐未实测为瓶颈；IOCP/批处理改动面大 | Windows 实测吞吐成为瓶颈 |
 | E5 | gcm.c 每次解密新建 EVP_CIPHER_CTX | 仅登录一次性调用，非性能项 | 顺手项 |
 | #5 进阶 | root 时 SO_RCVBUFFORCE 真正生效 | SOCKS 模式定位免 root，force 无效 | 无（保留最低成本版即可） |
-| #3/#7 | DNS 线程池/缓存/合并；reservev 尾部小槽 + commitv | 线程创建 ~50µs vs DNS RTT 几十 ms；窗口边缘才见效 | 页面加载场景实测连接建立延迟分布 |
+| #3/#7 | DNS 线程池/缓存/合并；发送窗口不足一个 MSS 时的小额提交 | 线程创建 ~50µs vs DNS RTT 几十 ms；窗口边缘才见效 | 页面加载场景实测连接建立延迟分布 |
 
 ## 基准方法
 
@@ -70,3 +70,59 @@
 - 单轮噪声带 10.7–13.8 Gbit/s（8 客户端）；结论需多轮或用计数器
 - `srv_ticks` 只统计 server 主线程的 /proc/<pid>/stat，**不**含 16 个 recv
   线程；严谨的 server CPU 对比需采样 /proc/<pid>/task/*/stat 或 strace -c
+
+### 免 root 的 SOCKS 上传回归与 A/B
+
+只测本地 SOCKS 上传，不测 OIDC 登录、物理网络、TUN 或 Wintun。无需校内账号。
+普通构建保持不变；在原生 Linux、macOS 或 MinGW 环境中可直接测：
+
+```sh
+cmake -S . -B build-check -DBUILD_TESTING=ON
+cmake --build build-check --target check-socks-upload
+```
+
+套接字用例走真实本机 TCP、生产流读取函数及进程内的假 TCP 对端。它将排在前面的
+两个槽位释放、预先积压超过一个发送窗口的数据，再从套接字发送其余数据并半关闭；
+逐字节检查回显。第二次加上 IPv6 和乱序，最后运行八连接公平性用例。
+`IWAN_TEST_BENCH_BYTES=33554605` 可延长套接字用例（依然逐字节检查），输出的
+MB/s 仅供参考，不作为 CI 门槛；跨架构、跨运行器的数据不能用来给操作系统排名。
+
+**实际客户端入口的复测。** 在隔离的 Linux 测试机上用已有的
+`iwan-server --no-tun` 镜像服务，测试流量只发给回环地址；注意服务端本身默认在
+所有接口监听，不要暴露到公共网络。下面在同一 shell 中启动一组临时进程：
+
+```sh
+work=$(mktemp -d)
+(umask 077
+ openssl rand -hex 16 > "$work/pass"
+ printf 'bench:%s\n' "$(cat "$work/pass")" > "$work/users")
+IWAN_SRV_THREADS=1 ./bin/iwan-server --no-tun --port 16031 \
+    --users "$work/users" --user "$(id -un)" > "$work/server.log" 2>&1 &
+srv=$!
+./bin/iwan-client socks --server 127.0.0.1 --port 16031 --user bench \
+    --pass-file "$work/pass" --listen 127.0.0.1:11081 > "$work/client.log" 2>&1 &
+cli=$!
+# 等 server ready、SOCKS5 listening 后执行，避免将启动时间计入基准。
+python3 tests/bench_socks_upload.py --bytes 16777377 --rounds 2 --rtts 100
+python3 tests/bench_socks_upload.py --bytes 8388781 --rounds 2 --idle 15 --rtts 100
+kill "$cli" "$srv"; wait "$cli"; wait "$srv"
+rm -f "$work/pass" "$work/users" "$work/server.log" "$work/client.log"; rmdir "$work"
+```
+
+A/B 请固定服务端，用同一编译器和参数分别构建两个客户端，轮换 AB、BA；
+每一侧每次用新客户端、两个传输样本。同一连接先测 4 字节请求/应答，再发送大块数据、
+写半关闭，直到收到完整相同的数据和 EOF。吞吐为单向应用字节数除以回显耗时（十进制
+MB/s，不将两个方向相加，不包括握手），RTT 不包括建连。
+
+相对 `2ace6c2`，Linux x86-64、GCC 14.2 Release、BPF 关闭、同机单服务端接收线程的
+一次交替测试如下。每版每个样本都完成完整性和 EOF 检查：
+
+| 负载 | 每版传输次数 | 回显 MB/s 中位数（旧 → 新） | 4 字节 RTT p50 / p95（µs，旧 → 新） |
+|---|---:|---|---|
+| 单活动流，16,777,377 B | 18 | 320.6 → 354.4 | 46.7 / 95.8 → 41.1 / 91.5 |
+| 单活动流 + 15 条空闲流，8,388,781 B | 16 | 264.3 → 323.9 | 65.0 / 115.2 → 52.3 / 124.5 |
+
+RTT 栏取每次运行 200 个样本的 p50、p95，再分别取各运行的中位数。共享主机
+调度会使数值波动，吞吐的逐对胜场分别为 5/9、5/8；**不能据此保证校园网加速或
+尾延迟降低**。同一 Linux 构建下客户端 ELF 的 BSS 从 12,921,572 减至
+8,781,764 字节（少 4,139,808 字节静态存储，不是 RSS 测量）。

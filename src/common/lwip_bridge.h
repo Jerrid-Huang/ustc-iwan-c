@@ -1,18 +1,9 @@
 #ifndef IWAN_LWIP_BRIDGE_H
 #define IWAN_LWIP_BRIDGE_H
 
-/*
- * lwIP bridge: presents the SAME ns_* API as netstack.h so socks.c /
- * socks_flow.c compile unchanged, but backs it with the vendored lwIP
- * (NO_SYS=1 raw API, single event-loop thread). Selected by the
- * IWAN_TCP_STACK CMake option; see tcpstack.h.
- *
- * The public surface (types + function signatures + the 3 Netstack fields
- * and 4 TcpConn fields the socks layer reads) matches the removed historical
- * netstack.h implementation, so socks.c / socks_flow.c compile unchanged.
- * Bridge-internal state (the lwIP netif, tx queue, packet pool) is
- * additional and never touched by the socks layer.
- */
+/* The SOCKS event loop's TCP stack, backed by the vendored lwIP (raw
+ * NO_SYS API). tcpstack.h exposes this bridge; only lwip_bridge.c
+ * includes the actual lwIP headers. */
 
 #include <stdbool.h>
 #include <stddef.h>
