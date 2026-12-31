@@ -87,6 +87,13 @@ typedef struct _IWAN_NT_TX_SLOT {
     PIRP Irp;
     WSK_BUF_LIST List;
     ULONG Index;
+    /*
+     * Transport route this frame belongs to. The pool treats it as an opaque
+     * tag: it only has to hand the same value back to the submit callback, so
+     * frames of one route are never batched into another route's provider
+     * call. The transport, not the pool, owns the meaning and the range.
+     */
+    uint32_t RouteIndex;
     BOOLEAN InUse;
     /* Set while the slot hangs on the pending chain, waiting for the drain. */
     BOOLEAN Staged;
@@ -99,9 +106,9 @@ typedef struct _IWAN_NT_TX_SLOT {
  */
 typedef NTSTATUS (*IWAN_NT_TX_SUBMIT)(
     _In_opt_ void *Context,
+    _In_ uint32_t RouteIndex,
     _In_ PWSK_BUF_LIST List,
     _In_ ULONG Messages,
-    _In_ const IWAN_NT_SOCKADDR *Remote,
     _In_ PIRP Irp
     );
 
@@ -134,6 +141,8 @@ typedef struct _IWAN_NT_TX_ITEM {
 typedef struct _IWAN_NT_TX_QUEUE_FRAME {
     PUCHAR Buffer;
     ULONG Length;
+    /* Route the sealed frame is waiting to be submitted on. */
+    uint32_t RouteIndex;
 } IWAN_NT_TX_QUEUE_FRAME;
 
 struct _IWAN_NT_TX {
@@ -141,8 +150,6 @@ struct _IWAN_NT_TX {
     KEVENT IdleEvent;
     IWAN_NT_TX_SUBMIT Submit;
     void *SubmitContext;
-    IWAN_NT_SOCKADDR Remote;
-    BOOLEAN RemoteValid;
     ULONG SlotCount;
     /*
      * One batch is one submit, which is one WskSendMessages call. Accepted/this
@@ -229,14 +236,6 @@ IwanNtTxFinalize(
     _Inout_ PIWAN_NT_TX Tx
     );
 
-/* Peer address for every subsequent send. IRQL: PASSIVE_LEVEL. */
-_IRQL_requires_(PASSIVE_LEVEL)
-VOID
-IwanNtTxSetRemote(
-    _Inout_ PIWAN_NT_TX Tx,
-    _In_ const IWAN_NT_SOCKADDR *Remote
-    );
-
 /*
  * Transform one inner packet and submit it as one outer datagram, without
  * batching.
@@ -254,6 +253,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS
 IwanNtTxSend(
     _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
     _In_ const IWAN_NT_FRAME_HEADER *Header,
     _In_reads_bytes_opt_(IWAN_NT_FRAME_KEY_LEN) const uint8_t *Key,
     _In_reads_bytes_(InnerLength) const uint8_t *Inner,
@@ -275,6 +275,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS
 IwanNtTxSendBatch(
     _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
     _In_ const IWAN_NT_FRAME_HEADER *Header,
     _In_reads_bytes_opt_(IWAN_NT_FRAME_KEY_LEN) const uint8_t *Key,
     _In_reads_(Count) const IWAN_NT_TX_ITEM *Items,
@@ -294,6 +295,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS
 IwanNtTxSendRaw(
     _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
     _In_reads_bytes_(Length) const uint8_t *Payload,
     _In_ size_t Length
     );
@@ -309,6 +311,20 @@ _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 IwanNtTxWaitIdle(
     _Inout_ PIWAN_NT_TX Tx,
+    _In_ ULONG TimeoutMilliseconds
+    );
+
+/*
+ * Wait until no frame of RouteIndex is staged, queued or in flight. A route
+ * that is being torn down may not leave a send IRP pointing at a socket that is
+ * about to close, but waiting for the whole pool would stall the other routes.
+ * Pending frames of the route are drained first; IRQL: PASSIVE_LEVEL.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN
+IwanNtTxWaitRouteIdle(
+    _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
     _In_ ULONG TimeoutMilliseconds
     );
 
@@ -370,6 +386,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 BOOLEAN
 IwanNtTxQueueFrame(
     _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
     _Inout_ PUCHAR Buffer,
     _In_ ULONG Length
     );

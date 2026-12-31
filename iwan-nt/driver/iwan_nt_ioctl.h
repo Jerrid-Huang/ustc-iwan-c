@@ -75,9 +75,12 @@
 #define IWAN_NT_IOCTL_START_PEER IWAN_NT_CTL_CODE(0x807u)
 #define IWAN_NT_IOCTL_STOP_PEER IWAN_NT_CTL_CODE(0x808u)
 /*
- * The address the server assigned in the last accepted acknowledgement.
- * Reported only: the IP stack owns the adapter's addresses, so the caller
- * installs the lease where it wants it.
+ * The address the server assigned in the last accepted acknowledgement of one
+ * route. Optionally takes the 8-byte IWAN_NT_ROUTE_ABI selector: no input
+ * reports the selected route, the pre-slot behaviour, and a present selector
+ * reports that slot (zeroed when the slot has no peer). Reported only: the IP
+ * stack owns the adapter's addresses, so the caller installs the lease where
+ * it wants it.
  */
 #define IWAN_NT_IOCTL_GET_LEASE IWAN_NT_CTL_CODE(0x809u)
 /*
@@ -86,11 +89,54 @@
  * table the driver is enforcing.
  */
 #define IWAN_NT_IOCTL_SET_PREFIXES IWAN_NT_CTL_CODE(0x80au)
+/*
+ * Per-route ECF inputs, written by the service.
+ *
+ * The scheduler needs two values the driver cannot measure before the first
+ * ECHO answer: the route's RTT (the service probes it before the session
+ * exists) and its weight (nothing on the machine measures NIC capacity). A
+ * zero RttUs means "keep using the ECHO measurement"; a zero Weight means 1.
+ *
+ * IRQL: PASSIVE_LEVEL, and the route does not have to exist yet: the value is
+ * stored and applied when the peer comes up.
+ */
+#define IWAN_NT_IOCTL_SET_AGG_ROUTE IWAN_NT_CTL_CODE(0x80bu)
+/*
+ * The aggregate scheduler snapshot, read-only.
+ *
+ * Returns IWAN_NT_AGG_SNAPSHOT (defined in iwan_nt_agg.h, which user mode
+ * includes through the user control library) directly as the output buffer:
+ * no input, output length at least IWAN_NT_AGG_STATS_STRUCT_SIZE. The layout
+ * is part of the ABI and pinned by a _Static_assert in iwan_nt_transport.c:
+ *
+ *   0    Count        u32   routes reported (always the 8 slots)
+ *   4    FlowCount    u32   pinned flows in the table right now
+ *   8    HighTier     u32   1 when the last decision used the high tier
+ *   12   Disabled     u32   1 when the scheduler has no storage
+ *   16   Routes[8]    x 64  IWAN_NT_AGG_ROUTE_STATS per slot
+ *
+ * A route entry: RouteIndex, Live, RttUs, Weight, PinnedFlows, Reserved
+ * (6 x u32 = 24 bytes) then TxBytes, AckedBytes, RateBps, Picks, RrPicks
+ * (5 x u64 = 40 bytes). Counters are monotonic since the route was attached;
+ * a route going down purges its flows and resets TxBytes/AckedBytes/RateBps.
+ * RttUs is what the scheduler scored with (0 = unknown), RateBps is the EWMA
+ * and reads 0 until the first 500 ms sample, Picks counts new TCP flows pinned
+ * on the route and RrPicks counts packets sent there by weighted round robin.
+ */
+#define IWAN_NT_IOCTL_GET_AGG_STATS IWAN_NT_CTL_CODE(0x80cu)
+#define IWAN_NT_AGG_STATS_STRUCT_SIZE 528u
 
 #define IWAN_NT_SESSION_STRUCT_SIZE 24u
-#define IWAN_NT_ADDR_STRUCT_SIZE 24u
+/* 24 -> 28 when RouteIndex was appended; see IWAN_NT_ADDR_ABI below. */
+#define IWAN_NT_ADDR_STRUCT_SIZE 28u
 #define IWAN_NT_STATS_STRUCT_SIZE 440u
-#define IWAN_NT_CREDENTIALS_STRUCT_SIZE 176u
+/*
+ * Size of IWAN_NT_CREDENTIALS_ABI. It grew from 176 to 184 when RouteIndex and
+ * AggregationId were appended, and that growth is the version marker: the
+ * control path refuses a shorter input buffer, so an older caller (176 bytes)
+ * is rejected instead of having the new tail read as zeros.
+ */
+#define IWAN_NT_CREDENTIALS_STRUCT_SIZE 184u
 
 /* Field widths inside IWAN_NT_CREDENTIALS_ABI. */
 #define IWAN_NT_CREDENTIALS_USER_MAX 64u
@@ -100,6 +146,14 @@
  * deployment). Empty keeps the unsalted 1009 derivation.
  */
 #define IWAN_NT_CREDENTIALS_SALT_MAX 40u
+/*
+ * Highest route a credentials structure may name, plus one. A profile that
+ * never aggregates uses RouteIndex 0; the multi-route transport lands later and
+ * will hold this many slots. The driver's own bound is
+ * IWAN_NT_INGRESS_ROUTE_MAX, which a _Static_assert in iwan_nt_control.c keeps
+ * equal to this value.
+ */
+#define IWAN_NT_CREDENTIALS_ROUTE_MAX 8u
 
 /* Largest control frame accepted in either direction. */
 #define IWAN_NT_CONTROL_MAX 512u
@@ -109,6 +163,23 @@
  *
  * The driver copies them and never hands the pointers back, so the caller may
  * reuse the buffer as soon as the call returns.
+ *
+ * Layout, byte offsets, and the widths that produce them:
+ *
+ *   0   User[64]          IWAN_NT_CREDENTIALS_USER_MAX
+ *   64  Password[64]      IWAN_NT_CREDENTIALS_PASSWORD_MAX
+ *   128 Mtu               uint16_t
+ *   130 Reserved0         uint16_t, must be zero
+ *   132 Reserved1         uint32_t, must be zero
+ *   136 Salt[40]          IWAN_NT_CREDENTIALS_SALT_MAX
+ *   176 RouteIndex        uint32_t
+ *   180 AggregationId     uint32_t
+ *   184 = size            IWAN_NT_CREDENTIALS_STRUCT_SIZE
+ *
+ * The two route fields are appended last on purpose: an older caller's 176-byte
+ * buffer is refused by the size check in the control path rather than having
+ * bytes past its end read as a route, and a zero-filled buffer names route 0
+ * with no aggregation, which is exactly the pre-aggregation behaviour.
  */
 typedef struct _IWAN_NT_CREDENTIALS_ABI {
     uint8_t User[64];
@@ -122,6 +193,24 @@ typedef struct _IWAN_NT_CREDENTIALS_ABI {
      * NUL terminated when non-empty, all zero for the legacy derivation.
      */
     uint8_t Salt[40];
+    /*
+     * Route slot this handshake belongs to: 0 is the one route of a profile
+     * that never aggregates, so a zero-filled request keeps the single-route
+     * behaviour byte for byte. 1 .. IWAN_NT_CREDENTIALS_ROUTE_MAX-1 name the
+     * additional routes of an aggregation group; the value is passed to the
+     * transport that owns that slot and is never part of the wire format.
+     */
+    uint32_t RouteIndex;
+    /*
+     * OPEN TLV 0x11 (T_AGG_ID), the aggregation group every route of one
+     * virtual NIC sends. 0 omits the TLV, which is the default and the only
+     * value safe for the reference deployment: a production server answers an
+     * OPEN carrying an unknown TLV with a minimal ACK (sid 0) and no session
+     * at all. Non-zero is legal only against a server known to group sessions
+     * by this TLV (the in-tree iwan-server). Nothing derives it automatically:
+     * a caller that does not ask for aggregation leaves it zero.
+     */
+    uint32_t AggregationId;
 } IWAN_NT_CREDENTIALS_ABI;
 
 typedef struct _IWAN_NT_SESSION_ABI {
@@ -141,13 +230,65 @@ typedef struct _IWAN_NT_SESSION_ABI {
  * Address is in network order for the family named by Family (the first four
  * bytes for IPv4, all sixteen for IPv6); Port is in network order too. ScopeId
  * matters only for IPv6 link-local peers and must be zero otherwise.
+ *
+ * Layout, byte offsets, and the widths that produce them:
+ *
+ *   0   Address[16]     uint8_t
+ *   16  Port            uint16_t, network order
+ *   18  Family          uint16_t, AF_INET or AF_INET6
+ *   20  ScopeId         uint32_t
+ *   24  RouteIndex      uint32_t
+ *   28 = size           IWAN_NT_ADDR_STRUCT_SIZE
+ *
+ * The route field is appended last on purpose, exactly like the credentials
+ * growth: a caller built against the 24-byte shape is refused by the size check
+ * in the control path instead of being read past its end, or being silently
+ * taken as route 0. A zero-filled request names route 0, the one route of a
+ * profile that never aggregates.
  */
 typedef struct _IWAN_NT_ADDR_ABI {
     uint8_t Address[16];
     uint16_t Port;
     uint16_t Family;     /* AF_INET or AF_INET6 */
     uint32_t ScopeId;
+    /*
+     * Route slot the endpoint belongs to: 0 is the single-route default and
+     * 1 .. IWAN_NT_CREDENTIALS_ROUTE_MAX-1 name the additional routes. The
+     * transport keys the peer, its socket and its session by this value; it is
+     * never part of the wire format.
+     */
+    uint32_t RouteIndex;
 } IWAN_NT_ADDR_ABI;
+
+/*
+ * Route selector for requests that name a slot but carry no address:
+ * CLEAR_SESSION and STOP_PEER. A zero-length input keeps meaning route 0, so a
+ * caller from before the multi-route transport still stops the only route it
+ * knew about; a present request must be exactly this size, and Reserved must be
+ * zero. Both are additive to the ABI, not a change to an existing structure.
+ */
+#define IWAN_NT_ROUTE_STRUCT_SIZE 8u
+
+typedef struct _IWAN_NT_ROUTE_ABI {
+    uint32_t RouteIndex;   /* 0 .. IWAN_NT_CREDENTIALS_ROUTE_MAX-1 */
+    uint32_t Reserved;     /* must be zero */
+} IWAN_NT_ROUTE_ABI;
+
+/*
+ * The SET_AGG_ROUTE request. The plan sketched four 4-byte fields
+ * (RouteIndex/RttUs/Weight/Reserved) for 16 bytes; Weight and Flags are 16-bit
+ * here so the request carries both without touching the size, and Reserved
+ * keeps the structure at 16 bytes whatever a compiler does with alignment.
+ */
+#define IWAN_NT_AGG_ROUTE_STRUCT_SIZE 16u
+
+typedef struct _IWAN_NT_AGG_ROUTE_ABI {
+    uint32_t RouteIndex;   /* 0 .. IWAN_NT_CREDENTIALS_ROUTE_MAX-1 */
+    uint32_t RttUs;        /* 0 = unknown: keep using the ECHO measurement */
+    uint16_t Weight;       /* 0 = default 1 */
+    uint16_t Flags;        /* must be zero */
+    uint32_t Reserved;     /* must be zero */
+} IWAN_NT_AGG_ROUTE_ABI;
 
 /*
  * One coherent-enough snapshot. The transport writes this from PASSIVE_LEVEL
@@ -307,6 +448,10 @@ _Static_assert(sizeof(IWAN_NT_SESSION_ABI) == IWAN_NT_SESSION_STRUCT_SIZE,
  */
 _Static_assert(sizeof(IWAN_NT_ADDR_ABI) == IWAN_NT_ADDR_STRUCT_SIZE,
                "address ABI size changed");
+_Static_assert(sizeof(IWAN_NT_ROUTE_ABI) == IWAN_NT_ROUTE_STRUCT_SIZE,
+               "route ABI size changed");
+_Static_assert(sizeof(IWAN_NT_AGG_ROUTE_ABI) == IWAN_NT_AGG_ROUTE_STRUCT_SIZE,
+               "agg route ABI size changed");
 _Static_assert(sizeof(IWAN_NT_STATS_ABI) == IWAN_NT_STATS_STRUCT_SIZE,
                "STATS ABI size changed");
 _Static_assert(sizeof(IWAN_NT_PREFIX_ABI) == IWAN_NT_PREFIX_STRUCT_SIZE,

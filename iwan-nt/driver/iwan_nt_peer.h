@@ -88,6 +88,14 @@ typedef struct _IWAN_NT_PEER {
     /* Per-line salt from /m/config; empty means the unsalted 1009 derivation. */
     char Salt[32];
     uint16_t Mtu;
+    /*
+     * Which route slot this handshake owns, and the aggregation group its OPENs
+     * carry (0 = omit the TLV). Both default to zero, i.e. the single route
+     * with no aggregation; SetRoute is the only writer. The transport turns
+     * RouteIndex into the session-table key when the handshake comes up.
+     */
+    uint32_t RouteIndex;
+    uint32_t AggregationId;
 
     /* Session, valid while State == Up. */
     uint16_t Sid;
@@ -144,6 +152,19 @@ int
 IwanNtPeerSetSalt(
     IWAN_NT_PEER *Handshake,
     const char *Salt
+    );
+
+/*
+ * Record the route slot and aggregation id; call before the first tick.
+ *
+ * The caller validates RouteIndex against its own route bound. A handshake that
+ * never calls this keeps 0/0, which is the pre-aggregation shape.
+ */
+int
+IwanNtPeerSetRoute(
+    IWAN_NT_PEER *Handshake,
+    uint32_t RouteIndex,
+    uint32_t AggregationId
     );
 
 /*

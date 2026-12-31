@@ -49,6 +49,14 @@ extern "C" {
 #define IWAN_NT_SESSION_TLV_DNS 0x05u
 #define IWAN_NT_SESSION_TLV_GATEWAY 0x06u
 #define IWAN_NT_SESSION_TLV_ENCRYPT 0x08u
+/*
+ * Optional OPEN-only aggregation group id (T_AGG_ID on the Linux side): a
+ * 4-byte big-endian value, emitted only when IWAN_NT_SESSION_OPEN.AggregationId
+ * is non-zero. A server that groups by it hands every route of one virtual NIC
+ * the same inner address; a server that does not know it treats the TLV as an
+ * unknown item (Linux open_tlv's default arm).
+ */
+#define IWAN_NT_SESSION_TLV_AGG_ID 0x11u
 
 typedef struct _IWAN_NT_SESSION_OPEN {
     const char *User;
@@ -60,6 +68,14 @@ typedef struct _IWAN_NT_SESSION_OPEN {
      */
     const char *Salt;
     uint16_t Mtu;
+    /*
+     * OPEN TLV 0x11, 0 = omit. Non-zero is only legal against a server known to
+     * group sessions by T_AGG_ID (the in-tree iwan-server): the reference /
+     * production deployment answers an OPEN carrying an unknown TLV with a
+     * minimal ACK (sid 0) and issues no session, so the default stays 0 and no
+     * caller derives it from its aggregation preference.
+     */
+    uint32_t AggregationId;
 } IWAN_NT_SESSION_OPEN;
 
 typedef struct _IWAN_NT_SESSION_ACK {
@@ -108,7 +124,13 @@ IwanNtSessionKey(
     uint8_t Key[8]
     );
 
-/* Build the OPEN frame, including the signature over its own header. */
+/*
+ * Build the OPEN frame, including the signature over its own header.
+ *
+ * Emits MTU, USER, PASSWORD, ENCRYPT and, only when Open->AggregationId is
+ * non-zero, AGG_ID right after ENCRYPT. A zero id produces exactly the
+ * historical bytes; see the field comment for why the default must stay zero.
+ */
 IWAN_NT_SESSION_RESULT
 IwanNtSessionBuildOpen(
     const IWAN_NT_SESSION_OPEN *Open,

@@ -48,7 +48,7 @@ run_host_test() {
         flags="$flags -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all"
     fi
     printf '%-28s ' "$main"
-    if out=$(gcc -std=c11 $flags -I driver -I user \
+    if out=$(gcc -std=c11 $flags -I driver -I user -I tests \
                 "$main" "$@" -o "/tmp/iwan_nt_${name}_test" 2>&1) && \
        out=$("/tmp/iwan_nt_${name}_test" 2>&1); then
         echo "OK ($out)"
@@ -64,12 +64,16 @@ run_host_test demux tests/demux_test.c driver/iwan_nt_demux.c driver/iwan_nt_fra
 run_host_test mtu tests/mtu_test.c driver/iwan_nt_mtu.c
 run_host_test prefix tests/prefix_test.c driver/iwan_nt_prefix.c
 run_host_test ring tests/ring_test.c driver/iwan_nt_ring.c
+run_host_test route tests/route_test.c driver/iwan_nt_route.c
+run_host_test agg tests/agg_test.c driver/iwan_nt_agg.c
+run_host_test batch tests/batch_test.c driver/iwan_nt_batch.c
 run_host_test ingress tests/ingress_test.c driver/iwan_nt_ingress.c driver/iwan_nt_demux.c driver/iwan_nt_frame.c driver/iwan_nt_ring.c
 run_host_test inet tests/inet_test.c user/iwan_nt_inet.c
 run_host_test crypto tests/crypto_test.c driver/iwan_nt_crypto.c
 run_host_test session tests/session_test.c driver/iwan_nt_session.c driver/iwan_nt_crypto.c
 run_host_test peer tests/peer_test.c driver/iwan_nt_peer.c driver/iwan_nt_session.c driver/iwan_nt_crypto.c
 run_host_test pipeline tests/pipeline_test.c driver/iwan_nt_ingress.c driver/iwan_nt_demux.c driver/iwan_nt_frame.c driver/iwan_nt_ring.c driver/iwan_nt_session.c driver/iwan_nt_crypto.c
+run_host_test conformance tests/conformance_test.c driver/iwan_nt_session.c driver/iwan_nt_crypto.c driver/iwan_nt_frame.c
 run_host_test stress tests/stress_test.c driver/iwan_nt_ingress.c driver/iwan_nt_demux.c driver/iwan_nt_frame.c driver/iwan_nt_ring.c
 
 # iwan_nt_miniport.c needs the full ndis.h and is compiled on the CI runner only.

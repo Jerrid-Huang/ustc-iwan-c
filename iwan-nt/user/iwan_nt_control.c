@@ -95,20 +95,33 @@ IwanNtSetSession(
 
 BOOL
 IwanNtClearSession(
-    _In_ PIWAN_NT_DEVICE Device
+    _In_ PIWAN_NT_DEVICE Device,
+    _In_ UINT32 RouteIndex
     )
 {
+    IWAN_NT_ROUTE_ABI request;
+
+    if (RouteIndex == 0) {
+        /* No input keeps the historical single-route request byte for byte. */
+        return IwanNtIoctl(
+            Device, IWAN_NT_IOCTL_CLEAR_SESSION, NULL, 0, NULL, 0, NULL);
+    }
+    ZeroMemory(&request, sizeof(request));
+    request.RouteIndex = RouteIndex;
     return IwanNtIoctl(
-        Device, IWAN_NT_IOCTL_CLEAR_SESSION, NULL, 0, NULL, 0, NULL);
+        Device, IWAN_NT_IOCTL_CLEAR_SESSION, &request, sizeof(request),
+        NULL, 0, NULL);
 }
 
 BOOL
 IwanNtStartPeer(
     _In_ PIWAN_NT_DEVICE Device,
+    _In_ UINT32 RouteIndex,
     _In_z_ const char *User,
     _In_z_ const char *Password,
     _In_opt_z_ const char *Salt,
-    _In_ UINT16 Mtu
+    _In_ UINT16 Mtu,
+    _In_ UINT32 AggregationId
     )
 {
     IWAN_NT_CREDENTIALS_ABI request;
@@ -142,6 +155,8 @@ IwanNtStartPeer(
         CopyMemory(request.Salt, Salt, saltLength);
     }
     request.Mtu = Mtu;
+    request.RouteIndex = RouteIndex;
+    request.AggregationId = AggregationId;
 
     return IwanNtIoctl(
         Device, IWAN_NT_IOCTL_START_PEER, &request, (DWORD)sizeof(request),
@@ -150,11 +165,21 @@ IwanNtStartPeer(
 
 BOOL
 IwanNtStopPeer(
-    _In_ PIWAN_NT_DEVICE Device
+    _In_ PIWAN_NT_DEVICE Device,
+    _In_ UINT32 RouteIndex
     )
 {
+    IWAN_NT_ROUTE_ABI request;
+
+    if (RouteIndex == 0) {
+        return IwanNtIoctl(
+            Device, IWAN_NT_IOCTL_STOP_PEER, NULL, 0, NULL, 0, NULL);
+    }
+    ZeroMemory(&request, sizeof(request));
+    request.RouteIndex = RouteIndex;
     return IwanNtIoctl(
-        Device, IWAN_NT_IOCTL_STOP_PEER, NULL, 0, NULL, 0, NULL);
+        Device, IWAN_NT_IOCTL_STOP_PEER, &request, sizeof(request),
+        NULL, 0, NULL);
 }
 
 BOOL
@@ -162,7 +187,8 @@ IwanNtSetPeer(
     _In_ PIWAN_NT_DEVICE Device,
     _In_reads_bytes_(16) const UINT8 *Address,
     _In_ UINT16 Family,
-    _In_ UINT16 Port
+    _In_ UINT16 Port,
+    _In_ UINT32 RouteIndex
     )
 {
     IWAN_NT_ADDR_ABI request;
@@ -178,6 +204,7 @@ IwanNtSetPeer(
     request.Port = Port;
     request.Family = Family;
     request.ScopeId = 0;
+    request.RouteIndex = RouteIndex;
 
     return IwanNtIoctl(
         Device, IWAN_NT_IOCTL_SET_PEER, &request, sizeof(request), NULL, 0,
@@ -376,4 +403,26 @@ IwanNtGetStats(
     }
 
     return (returned == sizeof(*Stats)) ? TRUE : FALSE;
+}
+
+BOOL
+IwanNtGetAggStats(
+    _In_ PIWAN_NT_DEVICE Device,
+    _Out_ IWAN_NT_AGG_SNAPSHOT *Snapshot
+    )
+{
+    DWORD returned = 0;
+
+    if (Snapshot == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    if (IwanNtIoctl(
+            Device, IWAN_NT_IOCTL_GET_AGG_STATS, NULL, 0, Snapshot,
+            sizeof(*Snapshot), &returned) == FALSE) {
+        return FALSE;
+    }
+
+    return (returned == sizeof(*Snapshot)) ? TRUE : FALSE;
 }

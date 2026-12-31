@@ -210,11 +210,11 @@ IwanNtRunConnect(
      */
     abi_family = (family == 6) ? (uint16_t)AF_INET6 : (uint16_t)AF_INET;
     abi_port = (uint16_t)(((port & 0xFFu) << 8) | ((port >> 8) & 0xFFu));
-    if (IwanNtSetPeer(Device, address, abi_family, abi_port) == FALSE) {
+    if (IwanNtSetPeer(Device, address, abi_family, abi_port, 0u) == FALSE) {
         fprintf(stderr, "SET_PEER failed: %lu\n", GetLastError());
         return 1;
     }
-    if (IwanNtStartPeer(Device, Argv[4], Argv[5], salt, mtu) == FALSE) {
+    if (IwanNtStartPeer(Device, 0u, Argv[4], Argv[5], salt, mtu, 0u) == FALSE) {
         fprintf(stderr, "START_PEER failed: %lu\n", GetLastError());
         return 1;
     }
@@ -229,7 +229,7 @@ IwanNtRunConnect(
     for (;;) {
         if (IwanNtGetStats(Device, &stats) == FALSE) {
             fprintf(stderr, "GET_STATS failed: %lu\n", GetLastError());
-            (void)IwanNtStopPeer(Device);
+            (void)IwanNtStopPeer(Device, 0u);
             return 1;
         }
 
@@ -256,7 +256,7 @@ IwanNtRunConnect(
      * Leaving the handshake running would keep the tunnel alive behind a command
      * that has already exited, and the next connect would then be refused.
      */
-    if (IwanNtStopPeer(Device) == FALSE) {
+    if (IwanNtStopPeer(Device, 0u) == FALSE) {
         fprintf(stderr, "STOP_PEER failed: %lu\n", GetLastError());
         return 1;
     }

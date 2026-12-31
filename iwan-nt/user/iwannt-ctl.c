@@ -7,7 +7,7 @@
  *
  * Usage:
  *   iwannt-ctl stats
- *   iwannt-ctl peer <a.b.c.d> <port>
+ *   iwannt-ctl peer <a.b.c.d> <port> [route]
  *   iwannt-ctl session <sid-hex> <token-hex> <0|1> <key-hex>
  *   iwannt-ctl clear
  *   iwannt-ctl send <hex>
@@ -41,9 +41,10 @@ Usage(VOID)
             "usage:\n"
             "  iwannt-ctl check\n"
             "  iwannt-ctl stats\n"
+            "  iwannt-ctl agg\n"
             "  iwannt-ctl lease [ifindex] [prefix ...]\n"
             "  iwannt-ctl mtu [<carrier-mtu>|<peer address>]\n"
-            "  iwannt-ctl peer <a.b.c.d> <port>\n"
+            "  iwannt-ctl peer <a.b.c.d> <port> [route]\n"
             "  iwannt-ctl session <sid-hex> <token-hex> <0|1> <key-hex>\n"
             "  iwannt-ctl clear\n"
             "  iwannt-ctl send <hex>\n"
@@ -326,6 +327,51 @@ CommandStats(
  * The driver resolves the advertised MTU once, at adapter init, so a change here
  * takes effect on the next adapter start (device restart), not on the live one.
  */
+/*
+ * Print the aggregate ECF snapshot, one line per route.
+ *
+ * This is the only user-mode view of the aggregate policy: which route a new
+ * TCP flow was pinned to (Picks), how the weighted round robin split the rest
+ * (RrPicks), how many inner TCP bytes each route carries (TxBytes vs
+ * AckedBytes) and the delivery-rate estimate the score uses (RateBps). A route
+ * that went down shows Live 0, no flows and zeroed counters.
+ */
+static int
+CommandAgg(
+    _In_ PIWAN_NT_DEVICE Device
+    )
+{
+    IWAN_NT_AGG_SNAPSHOT snapshot;
+    const IWAN_NT_AGG_ROUTE_STATS *route;
+    unsigned i;
+
+    if (IwanNtGetAggStats(Device, &snapshot) == FALSE) {
+        fprintf(stderr, "agg stats failed: %lu\n", GetLastError());
+        return 1;
+    }
+
+    printf("aggregate: flows=%lu high_tier=%lu disabled=%lu\n",
+           (unsigned long)snapshot.FlowCount,
+           (unsigned long)snapshot.HighTier,
+           (unsigned long)snapshot.Disabled);
+    printf("route live    rtt_us weight    flows      tx_bytes    acked_bytes"
+           "     rate_bps       picks    rr_picks\n");
+    for (i = 0; i < IWAN_NT_AGG_ROUTES; i++) {
+        route = &snapshot.Routes[i];
+        printf("%5lu %4lu %9lu %6lu %9lu %13llu %15llu %12llu %11llu %11llu\n",
+               (unsigned long)route->RouteIndex,
+               (unsigned long)route->Live,
+               (unsigned long)route->RttUs,
+               (unsigned long)route->Weight,
+               (unsigned long)route->PinnedFlows,
+               (unsigned long long)route->TxBytes,
+               (unsigned long long)route->AckedBytes,
+               (unsigned long long)route->RateBps,
+               (unsigned long long)route->Picks,
+               (unsigned long long)route->RrPicks);
+    }
+    return 0;
+}
 static int
 CommandMtu(
     _In_ int Argc,
@@ -490,6 +536,7 @@ CommandPeer(
     UINT8 address[16];
     UINT16 family = 0;
     UINT16 port;
+    UINT32 route = 0;
 
     if (Argc < 4) {
         Usage();
@@ -505,10 +552,17 @@ CommandPeer(
         fprintf(stderr, "bad port: %s\n", Argv[3]);
         return 2;
     }
+    if (Argc > 4) {
+        route = (UINT32)strtoul(Argv[4], NULL, 10);
+        if (route >= IWAN_NT_CREDENTIALS_ROUTE_MAX) {
+            fprintf(stderr, "bad route: %s\n", Argv[4]);
+            return 2;
+        }
+    }
 
     /* The ABI takes the wire form, so the port is stored big endian. */
     if (IwanNtSetPeer(Device, address, (family == 6) ? AF_INET6 : AF_INET,
-                      _byteswap_ushort(port)) == FALSE) {
+                      _byteswap_ushort(port), route) == FALSE) {
         fprintf(stderr, "peer failed: %lu\n", GetLastError());
         return 1;
     }
@@ -694,6 +748,9 @@ CommandOpen(
     open.Password = Argv[3];
     open.Salt = NULL;
     open.Mtu = (uint16_t)strtoul(Argv[4], NULL, 10);
+    /* Never emit T_AGG_ID from the diagnostic tool: this OPEN is meant to be
+     * byte-identical to what a production profile sends. */
+    open.AggregationId = 0;
 
     status = IwanNtSessionBuildOpen(&open, frame, sizeof(frame), &length);
     if (status != IwanNtSessionOk) {
@@ -777,6 +834,8 @@ main(
         result = CommandCheck(&device);
     } else if (strcmp(argv[1], "stats") == 0) {
         result = CommandStats(&device);
+    } else if (strcmp(argv[1], "agg") == 0) {
+        result = CommandAgg(&device);
     } else if (strcmp(argv[1], "local") == 0) {
         result = CommandLocal(&device);
     } else if (strcmp(argv[1], "lease") == 0) {
@@ -786,7 +845,7 @@ main(
     } else if (strcmp(argv[1], "session") == 0) {
         result = CommandSession(&device, argc, argv);
     } else if (strcmp(argv[1], "clear") == 0) {
-        if (IwanNtClearSession(&device) == FALSE) {
+        if (IwanNtClearSession(&device, 0u) == FALSE) {
             fprintf(stderr, "clear failed: %lu\n", GetLastError());
             result = 1;
         } else {
@@ -802,7 +861,7 @@ main(
     } else if (strcmp(argv[1], "connect") == 0) {
         result = IwanNtRunConnect(&device, argc, argv);
     } else if (strcmp(argv[1], "disconnect") == 0) {
-        if (IwanNtStopPeer(&device) == FALSE) {
+        if (IwanNtStopPeer(&device, 0u) == FALSE) {
             fprintf(stderr, "disconnect failed: %lu\n", GetLastError());
             result = 1;
         } else {

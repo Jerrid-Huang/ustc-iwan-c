@@ -107,6 +107,8 @@
     <ClCompile Include="iwan_nt.c" />
     <ClCompile Include="iwan_nt_demux.c" />
     <ClCompile Include="iwan_nt_addr.c" />
+    <ClCompile Include="iwan_nt_agg.c" />
+    <ClCompile Include="iwan_nt_batch.c" />
     <ClCompile Include="iwan_nt_peer.c" />
     <ClCompile Include="iwan_nt_session.c" />
     <ClCompile Include="iwan_nt_crypto.c" />
@@ -119,6 +121,7 @@
       <PreprocessorDefinitions>NDIS_MINIPORT_DRIVER;NDIS630_MINIPORT;NDIS_WDM;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="iwan_nt_ring.c" />
+    <ClCompile Include="iwan_nt_route.c" />
     <ClCompile Include="iwan_nt_transport.c" />
     <ClCompile Include="iwan_nt_trace.c" />
     <ClCompile Include="iwan_nt_tx.c" />
@@ -129,6 +132,8 @@
   <ItemGroup>
     <ClInclude Include="iwan_nt_demux.h" />
     <ClInclude Include="iwan_nt_addr.h" />
+    <ClInclude Include="iwan_nt_agg.h" />
+    <ClInclude Include="iwan_nt_batch.h" />
     <ClInclude Include="iwan_nt_string.h" />
     <ClInclude Include="iwan_nt_peer.h" />
     <ClInclude Include="iwan_nt_session.h" />
@@ -140,6 +145,7 @@
     <ClInclude Include="iwan_nt_ingress.h" />
     <ClInclude Include="iwan_nt_miniport.h" />
     <ClInclude Include="iwan_nt_ring.h" />
+    <ClInclude Include="iwan_nt_route.h" />
     <ClInclude Include="iwan_nt_transport.h" />
     <ClInclude Include="iwan_nt_trace.h" />
     <ClInclude Include="iwan_nt_tx.h" />

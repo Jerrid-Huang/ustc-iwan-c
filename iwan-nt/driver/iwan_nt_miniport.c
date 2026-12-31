@@ -4,6 +4,7 @@
 #include "iwan_nt_prefix.h"
 
 #include "iwan_nt_transport.h"
+#include "iwan_nt_batch.h"
 #include "iwan_nt_trace.h"
 #include "iwan_nt_tx.h"
 #include "iwan_nt_control.h"
@@ -66,6 +67,11 @@ typedef enum _IWAN_NT_MINIPORT_STATE {
  * submissions.
  */
 #define IWAN_NT_MINIPORT_SEND_BATCH 32UL
+
+/* The flush hands each route's share of one batch to the grouping helper, so
+ * the staging bound and the grouping bound are the same number. */
+_Static_assert(IWAN_NT_MINIPORT_SEND_BATCH == IWAN_NT_BATCH_MAX,
+               "the staging batch and the grouping bound differ");
 
 /*
  * How many lists may be handed back in one go while a send chain is being
@@ -1432,6 +1438,12 @@ IwanNtMiniportStagePacket(
  *
  * A short batch is backpressure, not an error: the packets the pool could not
  * hold are reported as resources so the stack retries them.
+ *
+ * One provider call carries one frame header, i.e. one session and one inner
+ * family, so an aggregate profile splits the flush: every packet is pinned by
+ * the ECF scheduler and the batch is submitted as one sub-batch per
+ * (route, family). A single-route profile keeps the old path byte for byte:
+ * one route selection, one submit, no packet parsing.
  */
 _Use_decl_annotations_
 static ULONG
@@ -1442,14 +1454,104 @@ IwanNtMiniportFlushBatch(
     _Inout_ PNDIS_STATUS PacketStatus
     )
 {
+    IWAN_NT_TX_ITEM sub[IWAN_NT_MINIPORT_SEND_BATCH];
+    uint32_t keys[IWAN_NT_MINIPORT_SEND_BATCH];
+    uint32_t tcpBytes[IWAN_NT_MINIPORT_SEND_BATCH];
+    uint32_t order[IWAN_NT_BATCH_MAX];
+    IWAN_NT_BATCH_GROUP groups[IWAN_NT_BATCH_MAX];
     ULONG accepted = 0;
+    uint32_t route;
+    uint32_t index;
+    uint32_t groupCount;
 
     if (Count == 0) {
         return 0;
     }
 
-    (VOID)IwanNtTransportSendInnerBatch(
-        &adapter->Transport, Items, Count, &accepted);
+    if (IwanNtTransportAggLiveRoutes(&adapter->Transport) <= 1) {
+        /* Phase-1 behaviour: the whole batch travels one route. */
+        route = IwanNtTransportSelectRoute(&adapter->Transport);
+        if (route >= IWAN_NT_MAX_ROUTES) {
+            route = 0;
+        }
+        (VOID)IwanNtTransportSendInnerBatch(
+            &adapter->Transport, route, Items, Count, &accepted);
+        InterlockedExchangeAdd(&adapter->TxAccepted, (LONG)accepted);
+        if (accepted < Count) {
+            InterlockedExchangeAdd(&adapter->TxRejected,
+                                   (LONG)(Count - accepted));
+            *PacketStatus = NDIS_STATUS_RESOURCES;
+        }
+        return accepted;
+    }
+
+    /* Aggregate profile: pin each TCP flow, round-robin the rest, and pack
+     * the inner family into the key so a sub-batch never mixes frame types. */
+    for (index = 0; index < Count; index++) {
+        IWAN_NT_AGG_KEY key;
+        unsigned family = IwanNtFrameInnerFamily(Items[index].Inner,
+                                                 Items[index].InnerLength);
+
+        tcpBytes[index] = 0u;
+        if (IwanNtAggFlowKey(Items[index].Inner, Items[index].InnerLength,
+                             &key) == 0) {
+            route = IwanNtTransportAggPickRoute(&adapter->Transport, &key);
+            tcpBytes[index] = (uint32_t)Items[index].InnerLength;
+        } else {
+            route = IwanNtTransportAggPickAny(&adapter->Transport);
+        }
+        if (route >= IWAN_NT_MAX_ROUTES) {
+            route = IwanNtTransportSelectRoute(&adapter->Transport);
+        }
+        if (route >= IWAN_NT_MAX_ROUTES) {
+            route = 0u;
+        }
+        keys[index] = route | ((uint32_t)family << 16);
+    }
+
+    groupCount = IwanNtBatchGroup(keys, (uint32_t)Count, order, groups);
+    if (groupCount == 0u) {
+        /* Not reachable for a valid Count, but a lost group list must not
+         * drop the batch: send it the phase-1 way instead. */
+        route = IwanNtTransportSelectRoute(&adapter->Transport);
+        if (route >= IWAN_NT_MAX_ROUTES) {
+            route = 0;
+        }
+        (VOID)IwanNtTransportSendInnerBatch(
+            &adapter->Transport, route, Items, Count, &accepted);
+        InterlockedExchangeAdd(&adapter->TxAccepted, (LONG)accepted);
+        if (accepted < Count) {
+            InterlockedExchangeAdd(&adapter->TxRejected,
+                                   (LONG)(Count - accepted));
+            *PacketStatus = NDIS_STATUS_RESOURCES;
+        }
+        return accepted;
+    }
+
+    for (index = 0; index < groupCount; index++) {
+        ULONG groupAccepted = 0;
+        ULONG offset = groups[index].Start;
+        ULONG member;
+        uint64_t bytes = 0u;
+        uint32_t groupRoute = groups[index].Key & 0xffu;
+
+        for (member = 0; member < groups[index].Count; member++) {
+            sub[member] = Items[order[offset + member]];
+        }
+        (VOID)IwanNtTransportSendInnerBatch(
+            &adapter->Transport, groupRoute, sub, groups[index].Count,
+            &groupAccepted);
+        /* SendInnerBatch queues in order and reports how many it took, so the
+         * accepted prefix is what the ECF backlog counter may count. */
+        for (member = 0; member < groupAccepted; member++) {
+            bytes += tcpBytes[order[offset + member]];
+        }
+        if (bytes != 0u) {
+            IwanNtTransportAggNoteTx(&adapter->Transport, groupRoute,
+                                     (size_t)bytes);
+        }
+        accepted += groupAccepted;
+    }
 
     InterlockedExchangeAdd(&adapter->TxAccepted, (LONG)accepted);
     if (accepted < Count) {

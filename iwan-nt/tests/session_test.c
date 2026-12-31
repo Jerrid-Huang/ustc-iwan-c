@@ -54,8 +54,8 @@ CheckBytes(
 }
 
 /*
- * OPEN_ACK captured from the deployment. The identifiers are machine-order words,
- * so 00 09 is sid 0x0900 and e4 97 77 30 is token 0x307797e4, not the network-order
+ * OPEN_ACK captured from the deployment. The identifiers are network order, so
+ * 00 09 is sid 9 and e4 97 77 30 is token 0xe4977730, exactly as the server writes
  * readings 9 and 0xe4977730. The reference client loads both without a byte swap.
  */
 static const uint8_t RealAck[] = {
@@ -100,6 +100,7 @@ TestOpen(void)
     open.Password = "testpass123";
     open.Salt = NULL;
     open.Mtu = 1400;
+    open.AggregationId = 0;
 
     result = IwanNtSessionBuildOpen(&open, frame, sizeof(frame), &length);
     Check("open-ok", result == IwanNtSessionOk);
@@ -143,6 +144,9 @@ TestOpen(void)
         wire.Password = "testpass123";
         wire.Salt = NULL;
         wire.Mtu = 1400u;
+        /* AggregationId 0 is part of what this vector pins: appending the
+         * optional TLV would change every byte count in it. */
+        wire.AggregationId = 0;
         result = IwanNtSessionBuildOpen(&wire, built, sizeof(built), &builtLength);
         Check("wire-ok", result == IwanNtSessionOk);
         Check("wire-length", builtLength == sizeof(expected));
@@ -170,10 +174,147 @@ TestOpen(void)
         salted.Password = "testpass123";
         salted.Salt = "X8LKultXNQL4h9ntism9tE40";
         salted.Mtu = 1400u;
+        salted.AggregationId = 0;
         result = IwanNtSessionBuildOpen(&salted, built, sizeof(built), &builtLength);
         Check("salted-ok", result == IwanNtSessionOk);
         Check("salted-length", builtLength == sizeof(expected_salted));
         CheckBytes("salted-bytes", built, expected_salted, sizeof(expected_salted));
+    }
+}
+
+/*
+ * Walk the TLVs that follow the 24-byte prefix. Returns the number found, or 0
+ * when the frame does not end exactly on a TLV boundary.
+ */
+static size_t
+TlvTypes(
+    const uint8_t *Frame,
+    size_t Length,
+    uint8_t *Types,
+    uint8_t *Lengths,
+    size_t Capacity
+    )
+{
+    size_t offset = IWAN_NT_SESSION_PREFIX;
+    size_t count = 0u;
+
+    while (offset + 2u <= Length && count < Capacity) {
+        uint8_t tlvLength = Frame[offset + 1u];
+
+        if (tlvLength < 2u || tlvLength > Length - offset) {
+            return 0u;
+        }
+        Types[count] = Frame[offset];
+        Lengths[count] = tlvLength;
+        count++;
+        offset += tlvLength;
+    }
+    return (offset == Length) ? count : 0u;
+}
+
+/*
+ * The optional aggregation TLV (0x11, T_AGG_ID).
+ *
+ * Two properties matter more than the bytes themselves:
+ *
+ *   - a zero id emits nothing, so a profile that does not aggregate produces
+ *     byte for byte what it produced before the field existed (the wire vector
+ *     in TestOpen pins that with AggregationId = 0 spelled out);
+ *   - a non-zero id lands immediately after ENCRYPT as a 4-byte big-endian
+ *     value, and the capacity guard charges exactly its six bytes, so a buffer
+ *     sized for the zero case is refused rather than overrun.
+ *
+ * This TLV must never reach the reference deployment: it answers an OPEN with
+ * an unknown TLV with a minimal ACK (sid 0) and no session. The builder is
+ * therefore gated on a value the caller has to set on purpose.
+ */
+static void
+TestOpenAggregation(void)
+{
+    static const uint8_t plainEncrypt[3] = { 0x08, 0x03, 0x01 };
+    IWAN_NT_SESSION_OPEN open;
+    IWAN_NT_SESSION_OPEN aggregated;
+    uint8_t plain[IWAN_NT_SESSION_CONTROL_MAX];
+    uint8_t withAgg[IWAN_NT_SESSION_CONTROL_MAX];
+    size_t plainLength = 0u;
+    size_t withAggLength = 0u;
+    IWAN_NT_SESSION_RESULT result;
+
+    open.User = "_rev_m_2";
+    open.Password = "testpass123";
+    open.Salt = NULL;
+    open.Mtu = 1400;
+    open.AggregationId = 0;
+    aggregated = open;
+    aggregated.AggregationId = 0x01020304u;
+
+    result = IwanNtSessionBuildOpen(&open, plain, sizeof(plain), &plainLength);
+    Check("agg-zero-ok", result == IwanNtSessionOk);
+    Check("agg-zero-length", plainLength == 59u);
+    CheckBytes("agg-zero-tail", plain + 56u, plainEncrypt, sizeof(plainEncrypt));
+
+    result = IwanNtSessionBuildOpen(&aggregated, withAgg, sizeof(withAgg),
+                                    &withAggLength);
+    Check("agg-ok", result == IwanNtSessionOk);
+    /* 59 + 2 TLV header + 4 value. */
+    Check("agg-length", withAggLength == 65u);
+    /* Everything up to the new TLV is untouched: the signature covers only the
+     * header, and the TLVs ahead of it keep their bytes and offsets. */
+    CheckBytes("agg-prefix", withAgg, plain, 59u);
+    CheckBytes("agg-encrypt", withAgg + 56u, plainEncrypt,
+               sizeof(plainEncrypt));
+    /* Type 0x11, length byte 6 (it counts its own two bytes), value BE. */
+    CheckBytes("agg-tlv", withAgg + 59u,
+               (const uint8_t *)"\x11\x06\x01\x02\x03\x04", 6u);
+
+    /* The declared order is MTU, USER, PASSWORD, ENCRYPT, then AGG_ID. Walking
+     * the TLVs keeps that from resting on the hard-coded offsets alone. */
+    {
+        static const uint8_t expectedTypes[] =
+            { 0x03u, 0x01u, 0x02u, 0x08u, 0x11u };
+        uint8_t types[8];
+        uint8_t lengths[8];
+        size_t count;
+
+        count = TlvTypes(withAgg, withAggLength, types, lengths, 8u);
+        Check("agg-tlv-count", count == 5u);
+        Check("agg-tlv-order", count == 5u &&
+              memcmp(types, expectedTypes, sizeof(expectedTypes)) == 0);
+        Check("agg-tlv-lengths", count == 5u && lengths[4] == 6u);
+    }
+
+    /*
+     * Capacity: the zero case needs its historical 59 bytes, the aggregate case
+     * six more and no less. Each boundary is checked from both sides.
+     */
+    result = IwanNtSessionBuildOpen(&open, plain, 59u, &plainLength);
+    Check("agg-zero-exact-capacity", result == IwanNtSessionOk);
+    result = IwanNtSessionBuildOpen(&open, plain, 58u, &plainLength);
+    Check("agg-zero-too-large", result == IwanNtSessionTooLarge);
+
+    result = IwanNtSessionBuildOpen(&aggregated, withAgg, 65u, &withAggLength);
+    Check("agg-exact-capacity", result == IwanNtSessionOk);
+    result = IwanNtSessionBuildOpen(&aggregated, withAgg, 64u, &withAggLength);
+    Check("agg-too-large", result == IwanNtSessionTooLarge);
+    /* A buffer that is enough for the zero case is not enough for this one. */
+    result = IwanNtSessionBuildOpen(&aggregated, withAgg, 59u, &withAggLength);
+    Check("agg-legacy-capacity-rejected", result == IwanNtSessionTooLarge);
+
+    /* The salt changes the password block, not the TLV order or the offset. */
+    {
+        IWAN_NT_SESSION_OPEN salted;
+
+        salted.User = "_rev_m_2";
+        salted.Password = "testpass123";
+        salted.Salt = "X8LKultXNQL4h9ntism9tE40";
+        salted.Mtu = 1400;
+        salted.AggregationId = 0x01020304u;
+        result = IwanNtSessionBuildOpen(&salted, withAgg, sizeof(withAgg),
+                                        &withAggLength);
+        Check("agg-salted-ok", result == IwanNtSessionOk);
+        Check("agg-salted-length", withAggLength == 65u);
+        CheckBytes("agg-salted-tlv", withAgg + 59u,
+                   (const uint8_t *)"\x11\x06\x01\x02\x03\x04", 6u);
     }
 }
 
@@ -196,8 +337,8 @@ TestParseAck(void)
     IwanNtSessionSignFrame(frame);
     result = IwanNtSessionParseAck(frame, sizeof(frame), &ack);
     Check("ack-ok", result == IwanNtSessionOk);
-    Check("ack-sid", ack.Sid == 0x0900u);
-    Check("ack-token", ack.Token == 0x307797e4u);
+    Check("ack-sid", ack.Sid == 0x0009u);
+    Check("ack-token", ack.Token == 0xe4977730u);
     Check("ack-mtu", ack.Mtu == 1400u);
     Check("ack-encrypted", ack.Encrypted == 1u);
     Check("ack-has-address", ack.HasAddress == 1);
@@ -250,7 +391,7 @@ TestEcho(void)
                                           frame, sizeof(frame), &length);
     Check("echo-ok", result == IwanNtSessionOk);
     Check("echo-length", length == IWAN_NT_SESSION_ECHO_LEN);
-    CheckBytes("echo-header", frame, (const uint8_t *)"\x15\x00\x09\x00\x30\x77\x97\xe4", 8u);
+    CheckBytes("echo-header", frame, (const uint8_t *)"\x15\x00\x00\x09\xe4\x97\x77\x30", 8u);
     /* The tick is host order, i.e. little endian on every platform this runs on. */
     CheckBytes("echo-tick", frame + 24u, (const uint8_t *)"\x88\x77\x66\x55\x44\x33\x22\x11", 8u);
     CheckBytes("echo-cur", frame + 32u, (const uint8_t *)"\x00\x00\x00\x00", 4u);
@@ -276,7 +417,7 @@ TestEchoResponse(void)
                                           frame, sizeof(frame), &length);
     Check("echo-resp-build", result == IwanNtSessionOk);
     frame[0] = 0x16;
-    /* The delays are machine-order words, same as everything else in the payload. */
+    /* The delay words are little-endian (protocol.md section 8), unlike the header. */
     frame[32] = 0x40;
     frame[33] = 0x1f;
     frame[34] = 0x00;
@@ -312,6 +453,7 @@ main(void)
 {
     TestKey();
     TestOpen();
+    TestOpenAggregation();
     TestParseAck();
     TestEcho();
     TestEchoResponse();

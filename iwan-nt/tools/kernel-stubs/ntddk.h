@@ -29,6 +29,7 @@
 #define _Out_
 #define _Inout_
 #define _In_opt_
+#define _In_opt_z_
 #define _Out_opt_
 #define _Inout_opt_
 #define _Outptr_
@@ -71,6 +72,7 @@ typedef unsigned long ULONG;
 typedef unsigned long long ULONG64;
 typedef long LONG;
 typedef long long LONGLONG;
+typedef unsigned long long ULONGLONG;
 typedef long long LONG64;
 typedef long NTSTATUS;
 typedef int BOOLEAN;
@@ -464,6 +466,7 @@ PVOID ExAllocatePool2(ULONG64 Flags, SIZE_T NumberOfBytes, ULONG Tag);
 VOID ExFreePoolWithTag(PVOID P, ULONG Tag);
 
 VOID KeInitializeSpinLock(KSPIN_LOCK *);
+VOID KeMemoryBarrier(VOID);
 VOID KeAcquireSpinLock(KSPIN_LOCK *, KIRQL *);
 VOID KeReleaseSpinLock(KSPIN_LOCK *, KIRQL);
 VOID KeAcquireSpinLockAtDpcLevel(KSPIN_LOCK *);
@@ -476,6 +479,8 @@ LONG KeReadStateEvent(PKEVENT);
 NTSTATUS KeWaitForSingleObject(
     PVOID Object, KWAIT_REASON WaitReason, MODE WaitMode,
     BOOLEAN Alertable, LARGE_INTEGER *Timeout);
+NTSTATUS KeDelayExecutionThread(
+    MODE WaitMode, BOOLEAN Alertable, LARGE_INTEGER *Interval);
 
 PIRP IoAllocateIrp(CCHAR StackSize, BOOLEAN ChargeQuota);
 VOID IoFreeIrp(PIRP);

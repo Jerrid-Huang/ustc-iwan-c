@@ -12,12 +12,12 @@ IwanNtFrameHeaderEncode(
 
     Out[0] = Header->Type;
     Out[1] = Header->Encrypt;
-    Out[2] = (uint8_t)(Header->Sid & 0xffu);
-    Out[3] = (uint8_t)((Header->Sid >> 8) & 0xffu);
-    Out[4] = (uint8_t)(Header->Token & 0xffu);
-    Out[5] = (uint8_t)((Header->Token >> 8) & 0xffu);
-    Out[6] = (uint8_t)((Header->Token >> 16) & 0xffu);
-    Out[7] = (uint8_t)((Header->Token >> 24) & 0xffu);
+    Out[2] = (uint8_t)((Header->Sid >> 8) & 0xffu);
+    Out[3] = (uint8_t)(Header->Sid & 0xffu);
+    Out[4] = (uint8_t)((Header->Token >> 24) & 0xffu);
+    Out[5] = (uint8_t)((Header->Token >> 16) & 0xffu);
+    Out[6] = (uint8_t)((Header->Token >> 8) & 0xffu);
+    Out[7] = (uint8_t)(Header->Token & 0xffu);
 }
 
 IWAN_NT_FRAME_RESULT
@@ -36,11 +36,11 @@ IwanNtFrameHeaderDecode(
 
     Header->Type = In[0];
     Header->Encrypt = In[1];
-    Header->Sid = (uint16_t)((uint16_t)In[2] | ((uint16_t)In[3] << 8));
-    Header->Token = ((uint32_t)In[4]) |
-                    ((uint32_t)In[5] << 8) |
-                    ((uint32_t)In[6] << 16) |
-                    ((uint32_t)In[7] << 24);
+    Header->Sid = (uint16_t)(((uint16_t)In[2] << 8) | (uint16_t)In[3]);
+    Header->Token = ((uint32_t)In[4] << 24) |
+                    ((uint32_t)In[5] << 16) |
+                    ((uint32_t)In[6] << 8) |
+                    (uint32_t)In[7];
     return IwanNtFrameOk;
 }
 

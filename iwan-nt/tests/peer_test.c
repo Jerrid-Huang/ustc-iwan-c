@@ -38,13 +38,13 @@ BuildAck(
     memset(Buffer, 0, 24u);
     Buffer[0] = IWAN_NT_SESSION_TYPE_OPEN_ACK;
     Buffer[1] = 1;
-    /* Machine-order words, as the peer writes them. */
-    Buffer[2] = (uint8_t)(Sid & 0xFFu);
-    Buffer[3] = (uint8_t)((Sid >> 8) & 0xFFu);
-    Buffer[4] = (uint8_t)(Token & 0xFFu);
-    Buffer[5] = (uint8_t)((Token >> 8) & 0xFFu);
-    Buffer[6] = (uint8_t)((Token >> 16) & 0xFFu);
-    Buffer[7] = (uint8_t)((Token >> 24) & 0xFFu);
+    /* Network order, as the peer writes them. */
+    Buffer[2] = (uint8_t)((Sid >> 8) & 0xFFu);
+    Buffer[3] = (uint8_t)(Sid & 0xFFu);
+    Buffer[4] = (uint8_t)((Token >> 24) & 0xFFu);
+    Buffer[5] = (uint8_t)((Token >> 16) & 0xFFu);
+    Buffer[6] = (uint8_t)((Token >> 8) & 0xFFu);
+    Buffer[7] = (uint8_t)(Token & 0xFFu);
     memcpy(Buffer + 24u, body, sizeof(body));
     IwanNtSessionSignFrame(Buffer);
     return 24u + sizeof(body);
@@ -71,13 +71,13 @@ BuildEchoAnswer(
     memset(Buffer, 0, length);
     Buffer[0] = IWAN_NT_SESSION_TYPE_ECHO_RESPONSE;
     Buffer[1] = 0;
-    /* Machine-order words, as the peer writes them. */
-    Buffer[2] = (uint8_t)(Sid & 0xFFu);
-    Buffer[3] = (uint8_t)((Sid >> 8) & 0xFFu);
-    Buffer[4] = (uint8_t)(Token & 0xFFu);
-    Buffer[5] = (uint8_t)((Token >> 8) & 0xFFu);
-    Buffer[6] = (uint8_t)((Token >> 16) & 0xFFu);
-    Buffer[7] = (uint8_t)((Token >> 24) & 0xFFu);
+    /* Network order, as the peer writes them. */
+    Buffer[2] = (uint8_t)((Sid >> 8) & 0xFFu);
+    Buffer[3] = (uint8_t)(Sid & 0xFFu);
+    Buffer[4] = (uint8_t)((Token >> 24) & 0xFFu);
+    Buffer[5] = (uint8_t)((Token >> 16) & 0xFFu);
+    Buffer[6] = (uint8_t)((Token >> 8) & 0xFFu);
+    Buffer[7] = (uint8_t)(Token & 0xFFu);
     /* The tick and the three delays sit at 24, 32, 36 and 40. */
     for (index = 0u; index < 8u; index++) {
         Buffer[24u + index] = (uint8_t)((Tick >> (8u * index)) & 0xFFu);
@@ -385,10 +385,50 @@ TestDataTimeout(void)
     CHECK(frame[0] == IWAN_NT_SESSION_TYPE_OPEN);
 }
 
+/*
+ * T_AGG_ID is off unless a caller names it.
+ *
+ * The reference deployment answers an OPEN carrying an unknown TLV with a
+ * minimal ACK (sid 0) and no session, so the default OPEN has to stay 59 bytes
+ * and only SetRoute may append the six-byte TLV. This also pins the offset the
+ * session builder's test checks: right after the ENCRYPT TLV.
+ */
+static void
+TestAggregationOpen(void)
+{
+    IWAN_NT_PEER handshake;
+    uint8_t frame[IWAN_NT_SESSION_CONTROL_MAX];
+    size_t length = 0;
+
+    CHECK(IwanNtPeerInitialize(&handshake, "_rev_m_2", "secret", 1400, 0u));
+    CHECK(handshake.RouteIndex == 0u);
+    CHECK(handshake.AggregationId == 0u);
+    CHECK(IwanNtPeerTick(&handshake, 0u, 0u, frame, sizeof(frame), &length) == 1);
+    CHECK(length == 59u);
+    CHECK(frame[0] == IWAN_NT_SESSION_TYPE_OPEN);
+
+    CHECK(IwanNtPeerSetRoute(&handshake, 3u, 0x01020304u));
+    CHECK(handshake.RouteIndex == 3u);
+    CHECK(handshake.AggregationId == 0x01020304u);
+
+    /* Next OPEN is due one interval later and carries the TLV. */
+    CHECK(IwanNtPeerTick(&handshake, 2000u, 2000000u, frame, sizeof(frame),
+                         &length) == 1);
+    CHECK(length == 65u);
+    /* ENCRYPT still ends at 59; AGG_ID is the last six bytes. */
+    CHECK(frame[56] == 0x08 && frame[57] == 0x03 && frame[58] == 0x01);
+    CHECK(frame[59] == IWAN_NT_SESSION_TLV_AGG_ID && frame[60] == 6u);
+    CHECK(frame[61] == 0x01 && frame[62] == 0x02 && frame[63] == 0x03 &&
+          frame[64] == 0x04);
+
+    CHECK(IwanNtPeerSetRoute(NULL, 0u, 0u) == 0);
+}
+
 int
 main(void)
 {
     TestOpenRetry();
+    TestAggregationOpen();
     TestEstablished();
     TestDuplicateAck();
     TestRejected();

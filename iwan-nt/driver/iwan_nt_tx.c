@@ -109,23 +109,17 @@ IwanNtTxSubmitChain(
     _In_ ULONG Count
     )
 {
-    IWAN_NT_SOCKADDR remote;
     NTSTATUS status;
     KIRQL oldIrql;
-    BOOLEAN remoteValid;
     ULONG64 submitStart;
+    uint32_t route;
 
     if (Count == 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    KeAcquireSpinLock(&Tx->Lock, &oldIrql);
-    remoteValid = Tx->RemoteValid;
-    remote = Tx->Remote;
-    KeReleaseSpinLock(&Tx->Lock, oldIrql);
-    if (remoteValid == FALSE) {
-        return STATUS_INVALID_DEVICE_STATE;
-    }
+    /* TakePending hands out one route at a time, so the head names the batch. */
+    route = Head->RouteIndex;
 
     IoReuseIrp(Head->Irp, STATUS_SUCCESS);
     IoSetCompletionRoutine(
@@ -133,7 +127,7 @@ IwanNtTxSubmitChain(
 
     submitStart = KeQueryInterruptTime();
     status = Tx->Submit(
-        Tx->SubmitContext, &Head->List, Count, &remote, Head->Irp);
+        Tx->SubmitContext, route, &Head->List, Count, Head->Irp);
 
     if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
         /*
@@ -229,6 +223,7 @@ IwanNtTxReleaseQueueBuffer(
 BOOLEAN
 IwanNtTxQueueFrame(
     _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
     _Inout_ PUCHAR Buffer,
     _In_ ULONG Length
     )
@@ -244,6 +239,7 @@ IwanNtTxQueueFrame(
     if (Tx->RingCount < IWAN_NT_TX_QUEUE_MAX) {
         Tx->Ring[Tx->RingTail].Buffer = Buffer;
         Tx->Ring[Tx->RingTail].Length = Length;
+        Tx->Ring[Tx->RingTail].RouteIndex = RouteIndex;
         Tx->RingTail = (Tx->RingTail + 1) % (ULONG)IWAN_NT_TX_QUEUE_MAX;
         Tx->RingCount++;
         pushed = TRUE;
@@ -280,7 +276,8 @@ static BOOLEAN
 IwanNtTxDequeueFrame(
     _Inout_ PIWAN_NT_TX Tx,
     _Out_ PUCHAR *Buffer,
-    _Out_ PULONG Length
+    _Out_ PULONG Length,
+    _Out_ uint32_t *RouteIndex
     )
 {
     KIRQL oldIrql;
@@ -290,6 +287,7 @@ IwanNtTxDequeueFrame(
     if (Tx->RingCount != 0) {
         *Buffer = Tx->Ring[Tx->RingHead].Buffer;
         *Length = Tx->Ring[Tx->RingHead].Length;
+        *RouteIndex = Tx->Ring[Tx->RingHead].RouteIndex;
         Tx->RingHead = (Tx->RingHead + 1) % (ULONG)IWAN_NT_TX_QUEUE_MAX;
         Tx->RingCount--;
         popped = TRUE;
@@ -312,16 +310,18 @@ IwanNtTxDrainQueued(
         PIWAN_NT_TX_SLOT slot;
         PUCHAR buffer = NULL;
         ULONG length = 0;
+        uint32_t route = 0;
 
         slot = IwanNtTxClaimSlot(Tx);
         if (slot == NULL) {
             return;
         }
-        if (!IwanNtTxDequeueFrame(Tx, &buffer, &length)) {
+        if (!IwanNtTxDequeueFrame(Tx, &buffer, &length, &route)) {
             IwanNtTxAbandonSlot(Tx, slot, FALSE);
             return;
         }
         RtlCopyMemory(slot->Buffer, buffer, length);
+        slot->RouteIndex = route;
         slot->List.Buffer.Mdl = slot->Mdl;
         slot->List.Buffer.Offset = 0;
         slot->List.Buffer.Length = length;
@@ -361,7 +361,12 @@ IwanNtTxTakePending(
 
         slot->Staged = FALSE;
         taken++;
-        if (taken == Max || next == NULL) {
+        /*
+         * A provider call serves one route, so the chain ends at a route
+         * boundary as well as at Max. The rest stays staged for the next drain.
+         */
+        if (taken == Max || next == NULL ||
+            next->RouteIndex != head->RouteIndex) {
             /* Detached chain ends here; whatever follows stays staged. */
             slot->List.Next = NULL;
             Tx->PendingHead = next;
@@ -490,6 +495,7 @@ IwanNtTxInitialize(
         slot->Index = index;
         slot->InUse = FALSE;
         slot->Staged = FALSE;
+        slot->RouteIndex = 0xFFFFFFFFu;
     }
 
     Tx->SlotCount = IWAN_NT_TX_SLOTS;
@@ -626,23 +632,6 @@ IwanNtTxFinalize(
     Tx->PendingCount = 0;
 }
 
-_IRQL_requires_(PASSIVE_LEVEL)
-VOID
-IwanNtTxSetRemote(
-    _Inout_ PIWAN_NT_TX Tx,
-    _In_ const IWAN_NT_SOCKADDR *Remote
-    )
-{
-    PAGED_CODE();
-
-    if (Tx == NULL || Remote == NULL) {
-        return;
-    }
-
-    Tx->Remote = *Remote;
-    Tx->RemoteValid = TRUE;
-}
-
 _IRQL_requires_max_(DISPATCH_LEVEL)
 /*
  * Claim a free slot, or fail without touching the pool.
@@ -675,6 +664,9 @@ IwanNtTxClaimSlot(
             slot = &Tx->Slots[index];
             slot->InUse = TRUE;
             slot->Staged = FALSE;
+            /* No route until the send path tags it; a stale tag would make a
+             * per-route drain wait on a slot that is not its own. */
+            slot->RouteIndex = 0xFFFFFFFFu;
             Tx->FreeCount--;
             Tx->InFlight++;
             KeClearEvent(&Tx->IdleEvent);
@@ -751,21 +743,11 @@ IwanNtTxSubmitSlot(
     _In_ size_t Length
     )
 {
-    IWAN_NT_SOCKADDR remote;
     NTSTATUS status;
     KIRQL oldIrql;
-    BOOLEAN remoteValid;
 
     if (Length == 0 || Length > IWAN_NT_TX_BUFFER_BYTES) {
         return STATUS_INVALID_PARAMETER;
-    }
-
-    KeAcquireSpinLock(&Tx->Lock, &oldIrql);
-    remoteValid = Tx->RemoteValid;
-    remote = Tx->Remote;
-    KeReleaseSpinLock(&Tx->Lock, oldIrql);
-    if (remoteValid == FALSE) {
-        return STATUS_INVALID_DEVICE_STATE;
     }
 
     /*
@@ -782,7 +764,7 @@ IwanNtTxSubmitSlot(
         Slot->Irp, IwanNtTxComplete, Slot, TRUE, TRUE, TRUE);
 
     status = Tx->Submit(
-        Tx->SubmitContext, &Slot->List, 1, &remote, Slot->Irp);
+        Tx->SubmitContext, Slot->RouteIndex, &Slot->List, 1, Slot->Irp);
 
     if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
         IwanNtTxAbandonSlot(Tx, Slot, TRUE);
@@ -831,6 +813,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS
 IwanNtTxSendBatch(
     _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
     _In_ const IWAN_NT_FRAME_HEADER *Header,
     _In_reads_bytes_opt_(IWAN_NT_FRAME_KEY_LEN) const uint8_t *Key,
     _In_reads_(Count) const IWAN_NT_TX_ITEM *Items,
@@ -882,7 +865,8 @@ IwanNtTxSendBatch(
                 queued, IWAN_NT_TX_QUEUE_BYTES, innerLength, Header, Key,
                 &frameLength);
             if (seal != IwanNtFrameOk ||
-                !IwanNtTxQueueFrame(Tx, queued, (ULONG)frameLength)) {
+                !IwanNtTxQueueFrame(Tx, RouteIndex, queued,
+                                    (ULONG)frameLength)) {
                 IwanNtTxReleaseQueueBuffer(Tx, queued);
                 break;
             }
@@ -924,6 +908,8 @@ IwanNtTxSendBatch(
                 (uint8_t *)slot->Buffer, IWAN_NT_TX_BUFFER_BYTES,
                 innerLength, Header, Key, &frameLength);
         }
+        /* One batch belongs to one route; the drain never mixes them. */
+        slot->RouteIndex = RouteIndex;
         if (seal != IwanNtFrameOk) {
             IwanNtTxAbandonSlot(Tx, slot, TRUE);
             break;
@@ -988,6 +974,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS
 IwanNtTxSend(
     _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
     _In_ const IWAN_NT_FRAME_HEADER *Header,
     _In_reads_bytes_opt_(IWAN_NT_FRAME_KEY_LEN) const uint8_t *Key,
     _In_reads_bytes_(InnerLength) const uint8_t *Inner,
@@ -1017,6 +1004,7 @@ IwanNtTxSend(
     if (slot == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    slot->RouteIndex = RouteIndex;
 
     seal = IwanNtFrameSeal(
         (uint8_t *)slot->Buffer, IWAN_NT_TX_BUFFER_BYTES, Inner, InnerLength,
@@ -1039,6 +1027,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS
 IwanNtTxSendRaw(
     _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
     _In_reads_bytes_(Length) const uint8_t *Payload,
     _In_ size_t Length
     )
@@ -1056,6 +1045,7 @@ IwanNtTxSendRaw(
     if (slot == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    slot->RouteIndex = RouteIndex;
 
     /*
      * Verbatim: the control plane assembles its own frame header, signature
@@ -1158,6 +1148,96 @@ IwanNtTxWaitIdle(
 
     /* The event is notification type, so re-check the counters it stands for. */
     return (BOOLEAN)(IwanNtTxInFlight(Tx) == 0 && IwanNtTxPending(Tx) == 0);
+}
+
+/*
+ * Is any frame of one route still owned by the pool? That is a claimed slot
+ * (staged or in flight) or a sealed frame waiting in the second-level ring.
+ * Called with Lock held.
+ */
+static BOOLEAN
+IwanNtTxRouteBusyLocked(
+    _In_ const IWAN_NT_TX *Tx,
+    _In_ uint32_t RouteIndex
+    )
+{
+    ULONG index;
+    ULONG frame;
+
+    for (index = 0; index < Tx->SlotCount; index++) {
+        if (Tx->Slots[index].InUse != FALSE &&
+            Tx->Slots[index].RouteIndex == RouteIndex) {
+            return TRUE;
+        }
+    }
+    for (frame = 0; frame < Tx->RingCount; frame++) {
+        ULONG slot = (Tx->RingHead + frame) % (ULONG)IWAN_NT_TX_QUEUE_MAX;
+
+        if (Tx->Ring[slot].RouteIndex == RouteIndex) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN
+IwanNtTxRouteBusy(
+    _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex
+    )
+{
+    KIRQL oldIrql;
+    BOOLEAN busy;
+
+    KeAcquireSpinLock(&Tx->Lock, &oldIrql);
+    busy = IwanNtTxRouteBusyLocked(Tx, RouteIndex);
+    KeReleaseSpinLock(&Tx->Lock, oldIrql);
+    return busy;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN
+IwanNtTxWaitRouteIdle(
+    _Inout_ PIWAN_NT_TX Tx,
+    _In_ uint32_t RouteIndex,
+    _In_ ULONG TimeoutMilliseconds
+    )
+{
+    LARGE_INTEGER interval;
+    ULONG64 deadline;
+
+    PAGED_CODE();
+
+    if (Tx == NULL) {
+        return FALSE;
+    }
+
+    /*
+     * Submit whatever the route already queued before looking at the pool: a
+     * sealed frame waiting for a slot is not idle, and a drain is what moves it.
+     */
+    IwanNtTxDrain(Tx);
+
+    if (!IwanNtTxRouteBusy(Tx, RouteIndex)) {
+        return TRUE;
+    }
+    if (TimeoutMilliseconds == 0) {
+        return FALSE;
+    }
+
+    interval.QuadPart = -10000LL;   /* 1 ms */
+    deadline = (ULONG64)KeQueryInterruptTime() +
+               ((ULONG64)TimeoutMilliseconds * 10000u);
+    for (;;) {
+        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        IwanNtTxDrain(Tx);
+        if (!IwanNtTxRouteBusy(Tx, RouteIndex)) {
+            return TRUE;
+        }
+        if ((ULONG64)KeQueryInterruptTime() >= deadline) {
+            return FALSE;
+        }
+    }
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)

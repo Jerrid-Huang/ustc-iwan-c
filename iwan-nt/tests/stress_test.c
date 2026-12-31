@@ -125,10 +125,12 @@ TestIngressRandom(void)
     IwanNtIngressInitialize(&ingress);
     IwanNtIngressAttach(&ingress, &ring, NULL, NULL);
 
+    /* RouteIndex 0 is the single-route default; zero the whole entry so the
+     * key and the route are defined, as a caller of the ABI would zero it. */
+    memset(&session, 0, sizeof(session));
     session.Sid = 0x1234u;
     session.Token = 0x12345678u;
     session.Encrypted = 0;
-    memset(session.Key, 0, sizeof(session.Key));
     IwanNtIngressSetSession(&ingress, &session);
 
     for (iteration = 0; iteration < 5000u; iteration++) {

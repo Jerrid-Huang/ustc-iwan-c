@@ -25,6 +25,7 @@
 #endif
 
 #include "../driver/iwan_nt_ioctl.h"
+#include "../driver/iwan_nt_agg.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -57,7 +58,8 @@ IwanNtSetSession(
 
 BOOL
 IwanNtClearSession(
-    _In_ PIWAN_NT_DEVICE Device
+    _In_ PIWAN_NT_DEVICE Device,
+    _In_ UINT32 RouteIndex
     );
 
 /*
@@ -67,16 +69,19 @@ IwanNtClearSession(
 BOOL
 IwanNtStartPeer(
     _In_ PIWAN_NT_DEVICE Device,
+    _In_ UINT32 RouteIndex,
     _In_z_ const char *User,
     _In_z_ const char *Password,
     _In_opt_z_ const char *Salt,
-    _In_ UINT16 Mtu
+    _In_ UINT16 Mtu,
+    _In_ UINT32 AggregationId
     );
 
 /* Stop the in-kernel handshake and drop the session it installed. */
 BOOL
 IwanNtStopPeer(
-    _In_ PIWAN_NT_DEVICE Device
+    _In_ PIWAN_NT_DEVICE Device,
+    _In_ UINT32 RouteIndex
     );
 
 /*
@@ -90,7 +95,8 @@ IwanNtSetPeer(
     _In_ PIWAN_NT_DEVICE Device,
     _In_reads_bytes_(16) const UINT8 *Address,
     _In_ UINT16 Family,
-    _In_ UINT16 Port
+    _In_ UINT16 Port,
+    _In_ UINT32 RouteIndex
     );
 
 /* Send one complete control frame (frame header, signature and TLVs). */
@@ -156,6 +162,13 @@ BOOL
 IwanNtGetStats(
     _In_ PIWAN_NT_DEVICE Device,
     _Out_ IWAN_NT_STATS_ABI *Stats
+    );
+
+/* Read the aggregate ECF scheduler snapshot (GET_AGG_STATS). */
+BOOL
+IwanNtGetAggStats(
+    _In_ PIWAN_NT_DEVICE Device,
+    _Out_ IWAN_NT_AGG_SNAPSHOT *Snapshot
     );
 
 #ifdef __cplusplus

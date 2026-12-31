@@ -5,6 +5,16 @@
 /* Protocol minimum: 8-byte frame header plus the 16-byte control signature. */
 #define IWAN_NT_CONTROL_MIN_BYTES (8u + 16u)
 
+/*
+ * The route bound the ABI publishes and the one the receive table is sized by
+ * must agree: a RouteIndex the control path accepts has to be addressable in
+ * the ingress, or a valid request would install a session nowhere.
+ */
+_Static_assert(IWAN_NT_CREDENTIALS_ROUTE_MAX == IWAN_NT_INGRESS_ROUTE_MAX,
+               "credentials route bound and ingress route bound differ");
+_Static_assert(IWAN_NT_CREDENTIALS_ROUTE_MAX == IWAN_NT_ROUTE_MAX,
+               "credentials route bound and route table bound differ");
+
 typedef struct _IWAN_NT_CONTROL_STATE {
     EX_RUNDOWN_REF AdapterRundown;
     KSPIN_LOCK AdapterLock;
@@ -123,8 +133,14 @@ IwanNtControlSetSession(
     /*
      * Copy field by field: user mode supplied this buffer, and the session
      * structure the transport keeps is a different (kernel) shape.
+     *
+     * This manual path exists for diagnostics and stays on route 0: the session
+     * ABI has no route field, and the route a handshake owns arrives with the
+     * credentials through START_PEER. A zero route installs exactly the session
+     * SET_SESSION always installed.
      */
     RtlZeroMemory(&session, sizeof(session));
+    session.RouteIndex = 0u;
     session.Sid = request->Sid;
     session.Token = request->Token;
     session.Encrypted = (request->Encrypted != 0) ? 1 : 0;
@@ -141,20 +157,62 @@ IwanNtControlSetSession(
     return STATUS_SUCCESS;
 }
 
+/*
+ * Route selector used by CLEAR_SESSION, STOP_PEER and GET_LEASE. All three
+ * requests existed before the transport had slots and took no input; no input
+ * keeps meaning DefaultRoute, so an old caller still reaches the only route it
+ * knew (0 for the commands, the selected route for the lease). A present
+ * request must be exactly the selector: a longer buffer is a build mismatch,
+ * not a route value to guess at.
+ */
+static NTSTATUS
+IwanNtControlRouteRequest(
+    _In_ PIRP Irp,
+    _In_ PIO_STACK_LOCATION Stack,
+    _In_ uint32_t DefaultRoute,
+    _Out_ uint32_t *RouteIndex
+    )
+{
+    const IWAN_NT_ROUTE_ABI *request;
+    ULONG length = Stack->Parameters.DeviceIoControl.InputBufferLength;
+
+    *RouteIndex = DefaultRoute;
+    if (length == 0) {
+        return STATUS_SUCCESS;
+    }
+    if (length != IWAN_NT_ROUTE_STRUCT_SIZE) {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    request = (const IWAN_NT_ROUTE_ABI *)Irp->AssociatedIrp.SystemBuffer;
+    if (request == NULL || request->Reserved != 0 ||
+        request->RouteIndex >= IWAN_NT_CREDENTIALS_ROUTE_MAX) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *RouteIndex = request->RouteIndex;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 IwanNtControlClearSession(
-    VOID
+    _In_ PIRP Irp,
+    _In_ PIO_STACK_LOCATION Stack
     )
 {
     PIWAN_NT_TRANSPORT transport;
     NTSTATUS status;
+    uint32_t route;
+
+    status = IwanNtControlRouteRequest(Irp, Stack, 0, &route);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
 
     status = IwanNtControlBegin(&transport);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    IwanNtTransportClearSession(transport);
+    IwanNtTransportClearSession(transport, route);
 
     IwanNtControlNotifySession(0);
 
@@ -168,17 +226,18 @@ IwanNtControlSetPeer(
     _In_ PIO_STACK_LOCATION Stack
     )
 {
-    const IWAN_NT_ADDR_ABI *request;
-    IWAN_NT_SOCKADDR remote;
-    PIWAN_NT_TRANSPORT transport;
-    NTSTATUS status;
+const IWAN_NT_ADDR_ABI *request;
+IWAN_NT_SOCKADDR remote;
+PIWAN_NT_TRANSPORT transport;
+NTSTATUS status;
 
-    if (Stack->Parameters.DeviceIoControl.InputBufferLength <
-        IWAN_NT_ADDR_STRUCT_SIZE) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    request = (const IWAN_NT_ADDR_ABI *)Irp->AssociatedIrp.SystemBuffer;
-    if (request == NULL || request->Port == 0 || request->ScopeId != 0) {
+if (Stack->Parameters.DeviceIoControl.InputBufferLength <
+    IWAN_NT_ADDR_STRUCT_SIZE) {
+    return STATUS_INVALID_PARAMETER;
+}
+request = (const IWAN_NT_ADDR_ABI *)Irp->AssociatedIrp.SystemBuffer;
+    if (request == NULL || request->Port == 0 || request->ScopeId != 0 ||
+        request->RouteIndex >= IWAN_NT_CREDENTIALS_ROUTE_MAX) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -205,7 +264,7 @@ IwanNtControlSetPeer(
         return status;
     }
 
-    status = IwanNtTransportSetPeer(transport, &remote);
+    status = IwanNtTransportSetPeer(transport, request->RouteIndex, &remote);
     IwanNtControlEnd();
     return status;
 }
@@ -313,7 +372,7 @@ IwanNtControlGetLocal(
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    if (IwanNtTransportGetLocal(transport, &local) == FALSE) {
+    if (IwanNtTransportGetLocal(transport, 0u, &local) == FALSE) {
         IwanNtControlEnd();
         return STATUS_DEVICE_NOT_READY;
     }
@@ -334,6 +393,7 @@ IwanNtControlGetLocal(
     reply->Port = port;
     reply->Family = family;
     reply->ScopeId = 0;
+    reply->RouteIndex = 0;
 
     IwanNtControlEnd();
 
@@ -350,6 +410,7 @@ IwanNtControlGetLease(
     IWAN_NT_LEASE_ABI *reply;
     IWAN_NT_PEER_LEASE peer;
     PIWAN_NT_TRANSPORT transport;
+    uint32_t route;
     NTSTATUS status;
 
     if (Stack->Parameters.DeviceIoControl.OutputBufferLength <
@@ -362,13 +423,18 @@ IwanNtControlGetLease(
         return STATUS_INVALID_PARAMETER;
     }
 
+    status = IwanNtControlRouteRequest(Irp, Stack, IWAN_NT_ROUTE_NONE, &route);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     status = IwanNtControlBegin(&transport);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
     RtlZeroMemory(&peer, sizeof(peer));
-    IwanNtTransportGetLease(transport, &peer);
+    IwanNtTransportGetLease(transport, route, &peer);
     RtlZeroMemory(reply, sizeof(*reply));
     if (peer.HasAddress != 0) {
         RtlCopyMemory(reply->Address, peer.Address, 4);
@@ -480,12 +546,25 @@ IwanNtControlStartPeer(
     char user[IWAN_NT_CREDENTIALS_USER_MAX];
     char password[IWAN_NT_CREDENTIALS_USER_MAX];
 
+    /*
+     * STRUCT_SIZE is 184 since RouteIndex and AggregationId were appended, and
+     * it doubles as the version marker: a caller built against the 176-byte
+     * shape is refused here instead of having its request read past the end, or
+     * its missing tail treated as route 0. A larger buffer is accepted because
+     * the tail is ignored.
+     */
     if (Stack->Parameters.DeviceIoControl.InputBufferLength <
         IWAN_NT_CREDENTIALS_STRUCT_SIZE) {
         return STATUS_INVALID_PARAMETER;
     }
     request = (const IWAN_NT_CREDENTIALS_ABI *)Irp->AssociatedIrp.SystemBuffer;
-    if (request == NULL || request->Mtu == 0) {
+    if (request == NULL || request->Mtu == 0 ||
+        request->RouteIndex >= IWAN_NT_CREDENTIALS_ROUTE_MAX) {
+        /*
+         * A route index past the last slot would install a session the receive
+         * path can never look up, so it is refused where it enters rather than
+         * dropped silently later.
+         */
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -503,8 +582,10 @@ IwanNtControlStartPeer(
         return status;
     }
 
-    status = IwanNtTransportStartPeer(transport, user, password, (const char *)request->Salt,
-                                      request->Mtu);
+    status = IwanNtTransportStartPeer(transport, request->RouteIndex,
+                                      user, password,
+                                      (const char *)request->Salt,
+                                      request->Mtu, request->AggregationId);
     if (NT_SUCCESS(status)) {
         /* The peer drives the session now, so the manual one must not linger. */
         IwanNtControlNotifySession(0);
@@ -605,19 +686,105 @@ IwanNtControlSetPrefixes(
 
 static NTSTATUS
 IwanNtControlStopPeer(
-    VOID
+    _In_ PIRP Irp,
+    _In_ PIO_STACK_LOCATION Stack
     )
 {
     PIWAN_NT_TRANSPORT transport;
     NTSTATUS status;
+    uint32_t route;
+
+    status = IwanNtControlRouteRequest(Irp, Stack, 0, &route);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
 
     status = IwanNtControlBegin(&transport);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    IwanNtTransportStopPeer(transport);
+    IwanNtTransportStopPeer(transport, route);
     IwanNtControlEnd();
+    return STATUS_SUCCESS;
+}
+
+/*
+ * SET_AGG_ROUTE: the service's per-route ECF inputs.
+ *
+ * The scheduler needs the route's RTT before the first ECHO answer and a
+ * weight nothing in the driver can measure; both are stored here and applied
+ * when the peer is (or becomes) up. The route does not have to exist yet.
+ */
+static NTSTATUS
+IwanNtControlSetAggRoute(
+    _In_ PIRP Irp,
+    _In_ PIO_STACK_LOCATION Stack
+    )
+{
+    const IWAN_NT_AGG_ROUTE_ABI *request;
+    PIWAN_NT_TRANSPORT transport;
+    NTSTATUS status;
+
+    if (Stack->Parameters.DeviceIoControl.InputBufferLength <
+        IWAN_NT_AGG_ROUTE_STRUCT_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    request = (const IWAN_NT_AGG_ROUTE_ABI *)Irp->AssociatedIrp.SystemBuffer;
+    if (request == NULL ||
+        request->RouteIndex >= IWAN_NT_CREDENTIALS_ROUTE_MAX ||
+        request->Flags != 0u || request->Reserved != 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    status = IwanNtControlBegin(&transport);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    status = IwanNtTransportSetAggRoute(transport, request->RouteIndex,
+                                        request->RttUs, request->Weight);
+
+    IwanNtControlEnd();
+    return status;
+}
+/*
+ * GET_AGG_STATS: copy the ECF scheduler snapshot into the output buffer.
+ *
+ * No input is read; the output is the whole IWAN_NT_AGG_SNAPSHOT. The counters
+ * are diagnostics, so the copy happens under the scheduler lock and may lag the
+ * wire by one packet.
+ */
+static NTSTATUS
+IwanNtControlGetAggStats(
+    _In_ PIRP Irp,
+    _In_ PIO_STACK_LOCATION Stack
+    )
+{
+    PIWAN_NT_AGG_SNAPSHOT out;
+    PIWAN_NT_TRANSPORT transport;
+    NTSTATUS status;
+
+    if (Stack->Parameters.DeviceIoControl.OutputBufferLength <
+        IWAN_NT_AGG_STATS_STRUCT_SIZE) {
+        Irp->IoStatus.Information = (ULONG_PTR)IWAN_NT_AGG_STATS_STRUCT_SIZE;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    out = (PIWAN_NT_AGG_SNAPSHOT)Irp->AssociatedIrp.SystemBuffer;
+    if (out == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    status = IwanNtControlBegin(&transport);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    RtlZeroMemory(out, sizeof(*out));
+    IwanNtTransportGetAggStats(transport, out);
+
+    IwanNtControlEnd();
+    Irp->IoStatus.Information = (ULONG_PTR)sizeof(*out);
     return STATUS_SUCCESS;
 }
 
@@ -631,7 +798,7 @@ IwanNtControlDispatchDeviceControl(
     case IWAN_NT_IOCTL_SET_SESSION:
         return IwanNtControlSetSession(Irp, Stack);
     case IWAN_NT_IOCTL_CLEAR_SESSION:
-        return IwanNtControlClearSession();
+        return IwanNtControlClearSession(Irp, Stack);
     case IWAN_NT_IOCTL_SET_PEER:
         return IwanNtControlSetPeer(Irp, Stack);
     case IWAN_NT_IOCTL_SEND_CONTROL:
@@ -649,9 +816,11 @@ IwanNtControlDispatchDeviceControl(
     case IWAN_NT_IOCTL_SET_PREFIXES:
         return IwanNtControlSetPrefixes(Irp, Stack);
     case IWAN_NT_IOCTL_STOP_PEER:
-        (VOID)Irp;
-        (VOID)Stack;
-        return IwanNtControlStopPeer();
+        return IwanNtControlStopPeer(Irp, Stack);
+    case IWAN_NT_IOCTL_SET_AGG_ROUTE:
+        return IwanNtControlSetAggRoute(Irp, Stack);
+    case IWAN_NT_IOCTL_GET_AGG_STATS:
+        return IwanNtControlGetAggStats(Irp, Stack);
     default:
         return STATUS_INVALID_DEVICE_REQUEST;
     }

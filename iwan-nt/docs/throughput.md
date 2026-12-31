@@ -178,3 +178,44 @@ The slirp column is the emulated bearer, not the driver: the same build reaches
 generated packet is accounted for as either `accepted` or `rejected` - the silent
 drops that used to swallow 44% are gone (see the second-level queue in the
 architecture notes).
+
+## Real USTC server, and the two receive-side mistakes it exposed (2026-11-19, 2.4.0.0)
+
+First end-to-end run against the production controller (`202.38.64.106:6001`,
+account `_rev_m_2`) instead of our own server. The controller salts the data plane
+credential, so the OPEN password block is
+`AES-128-ECB(MD5("mw" + user + salt), password zero padded)` where `salt` is the
+24 character string that `/m/config` carries per line; `encrypt_password()` in
+`src/common/crypto.c` still derives the unsalted 1009 form. With the salt the
+handshake completes in one shot (`opens=1 rejected=0`) and the controller answers
+`OPEN_ACK` with inner `198.18.3.233/24` and gateway `100.100.1.1`.
+
+Download of the 48 MB payload from `test.ustc.edu.cn` (`202.38.64.43`, routed into
+the tunnel with a /32) through the same guest, same moment:
+
+| build | change | curl | driver counted |
+|---|---|---|---|
+| 2.2.0.0 | first working tunnel | 24.6 / 25.7 / 24.2 / 26.4 Mbps | 0.6-1.4% `rx dropped` |
+| 2.3.0.0 | `IWAN_NT_MINIPORT_RX_SLOTS` 32 -> 256 | 83.3 / 91.7 Mbps | drops 0 |
+| 2.4.0.0 | drain bursts of <= 4 frames at once | **801 / 841 / 738 Mbps**, 544 Mbps on a 96 MB run | drops 0, 262k packets |
+
+Native, with the /32 removed and the driver idle: 826 / 798 Mbps. Linux client on
+the same account and server: 788 Mbps. So the tunnel now runs at line rate for
+this path, and the two faults were ours:
+
+1. **Receive slots were the backpressure.** Thirty two slots were not enough for a
+   gigabit burst; when a slot could not be claimed the frame was dropped, counted
+   only in the aggregate `RxDropped`. A 0.6-1.4% loss is enough for TCP to treat
+   the tunnel as congested, which is why the first working build sat at 26 Mbps.
+2. **The transmit batching delayed acknowledgements.** The queue was only drained
+   at 32 frames or on the 1 ms timer, so every acknowledgement waited up to a
+   millisecond; the round trip the peer's congestion control saw was inflated and
+   a download stalled. Draining a flush of four frames or fewer immediately took
+   the same path from 92 Mbps to 841 Mbps. Acknowledgements are latency, bulk
+   data is throughput, and the same queue cannot serve both with one rule.
+
+Reproduction: `iwannt-ctl connect <server> <port> <user> <password> 1400 1800 <salt>`,
+then `iwannt-ctl lease <ifindex>` and `netsh interface ipv4 add route
+prefix=202.38.64.43/32 interface=<ifindex> metric=1`, then download with the
+two-step cookie (`curl -c jar` on `/`, then `-b jar` on
+`/backend/garbage.php?ckSize=48`).

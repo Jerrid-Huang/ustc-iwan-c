@@ -36,24 +36,25 @@ IwanNtSessionGetBe16(
     return (uint16_t)(((uint16_t)Buffer[0] << 8) | (uint16_t)Buffer[1]);
 }
 
-
-/*
- * The session identifiers are not network order. The reference client loads them
- * with a plain 16/32-bit read and stores them with a plain write (no ntohs/ntohl
- * anywhere in its answer handler), so both ends must agree on the machine order of
- * the word -- little endian for the x86 builds this protocol ships for. Treating
- * them as network order parses an answer into a session whose identifiers never
- * match the ones on incoming frames, and every frame is then rejected as foreign.
- */
-static void
-IwanNtSessionPutLe16(
-    uint8_t *Buffer,
-    uint16_t Value
+static uint32_t
+IwanNtSessionGetBe32(
+    const uint8_t *Buffer
     )
 {
-    Buffer[0] = (uint8_t)(Value & 0xFFu);
-    Buffer[1] = (uint8_t)((Value >> 8) & 0xFFu);
+    return ((uint32_t)Buffer[0] << 24) | ((uint32_t)Buffer[1] << 16) |
+           ((uint32_t)Buffer[2] << 8) | (uint32_t)Buffer[3];
 }
+
+
+/*
+ * The frame header is network order: the reference client writes sid and token
+ * big-endian (pkt_hdr in src/common/protocol.c) and the reference server reads
+ * them the same way (server.c: sid = (raw[2] << 8) | raw[3]).
+ *
+ * The ECHO payload words are the exception: they are little-endian because the
+ * vendor client writes them that way (protocol.md section 8), which is why the
+ * Le helpers below stay for those fields and only those.
+ */
 
 static void
 IwanNtSessionPutLe32(
@@ -67,13 +68,6 @@ IwanNtSessionPutLe32(
     Buffer[3] = (uint8_t)((Value >> 24) & 0xFFu);
 }
 
-static uint16_t
-IwanNtSessionGetLe16(
-    const uint8_t *Buffer
-    )
-{
-    return (uint16_t)((uint16_t)Buffer[0] | ((uint16_t)Buffer[1] << 8));
-}
 
 static uint32_t
 IwanNtSessionGetLe32(
@@ -215,6 +209,7 @@ IwanNtSessionBuildOpen(
 {
     size_t userLength;
     size_t offset = IWAN_NT_SESSION_PREFIX;
+    size_t aggregationBytes;
     uint8_t password[16];
 
     if (Open == NULL || Open->User == NULL || Open->Password == NULL ||
@@ -226,7 +221,16 @@ IwanNtSessionBuildOpen(
     if (userLength == 0 || userLength > 64u) {
         return IwanNtSessionBadArgument;
     }
-    if (Capacity < IWAN_NT_SESSION_PREFIX + 4u + (2u + userLength) + 18u + 3u) {
+    /*
+     * The aggregation TLV is two header bytes plus the 4-byte value, and it is
+     * only written when the caller asked for one. Charging those six bytes to
+     * the capacity check in exactly that case keeps a zero id on the historical
+     * requirement, so a buffer sized for today's OPEN still builds today's
+     * bytes.
+     */
+    aggregationBytes = (Open->AggregationId != 0u) ? 6u : 0u;
+    if (Capacity < IWAN_NT_SESSION_PREFIX + 4u + (2u + userLength) + 18u + 3u +
+                       aggregationBytes) {
         return IwanNtSessionTooLarge;
     }
 
@@ -274,6 +278,23 @@ IwanNtSessionBuildOpen(
     Buffer[offset + 2u] = 1;
     offset += 3u;
 
+    /*
+     * TLV 0x11: aggregation group id, 4-byte big endian, immediately after
+     * ENCRYPT so the TLV order stays MTU, USER, PASSWORD, ENCRYPT, AGG_ID.
+     *
+     * Only a server that groups by this TLV may ever see it: the reference
+     * deployment answers an OPEN with an unknown TLV with a minimal ACK (sid 0)
+     * and no session, which is a silent handshake failure. A zero id therefore
+     * writes nothing at all, and the bytes are the pre-aggregation OPEN.
+     */
+    if (Open->AggregationId != 0u) {
+        Buffer[offset + 0u] = IWAN_NT_SESSION_TLV_AGG_ID;
+        /* The length byte is the whole TLV size, header included. */
+        Buffer[offset + 1u] = 6;
+        IwanNtSessionPutBe32(Buffer + offset + 2u, Open->AggregationId);
+        offset += 6u;
+    }
+
     IwanNtSessionSign(Buffer);
     *Length = offset;
     return IwanNtSessionOk;
@@ -303,8 +324,8 @@ IwanNtSessionParseAck(
     }
 
     IwanNtMemZero(Ack, sizeof(*Ack));
-    Ack->Sid = IwanNtSessionGetLe16(Frame + 2u);
-    Ack->Token = IwanNtSessionGetLe32(Frame + 4u);
+    Ack->Sid = IwanNtSessionGetBe16(Frame + 2u);
+    Ack->Token = IwanNtSessionGetBe32(Frame + 4u);
 
     offset = IWAN_NT_SESSION_PREFIX;
     while (offset + 2u <= Length) {
@@ -378,8 +399,8 @@ IwanNtSessionBuildEchoRequest(
     IwanNtMemZero(Buffer, IWAN_NT_SESSION_ECHO_LEN);
     Buffer[0] = IWAN_NT_SESSION_TYPE_ECHO_REQUEST;
     Buffer[1] = 0;
-    IwanNtSessionPutLe16(Buffer + 2u, Sid);
-    IwanNtSessionPutLe32(Buffer + 4u, Token);
+    IwanNtSessionPutBe16(Buffer + 2u, Sid);
+    IwanNtSessionPutBe32(Buffer + 4u, Token);
     IwanNtSessionSign(Buffer);
 
     offset = IWAN_NT_SESSION_PREFIX;
@@ -443,8 +464,8 @@ IwanNtSessionParseEchoResponse(
     }
 
     IwanNtMemZero(Echo, sizeof(*Echo));
-    Echo->Sid = IwanNtSessionGetLe16(Frame + 2u);
-    Echo->Token = IwanNtSessionGetLe32(Frame + 4u);
+    Echo->Sid = IwanNtSessionGetBe16(Frame + 2u);
+    Echo->Token = IwanNtSessionGetBe32(Frame + 4u);
     IwanNtMemCopy(&Echo->Tick, Frame + IWAN_NT_SESSION_PREFIX, sizeof(Echo->Tick));
     Echo->Current = IwanNtSessionGetLe32(Frame + IWAN_NT_SESSION_PREFIX + 8u);
     Echo->Minimum = IwanNtSessionGetLe32(Frame + IWAN_NT_SESSION_PREFIX + 12u);

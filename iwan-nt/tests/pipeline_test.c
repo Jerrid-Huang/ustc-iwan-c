@@ -136,9 +136,9 @@ main(void)
     CHECK(poppedLength == sizeof(kAck));
     CHECK(memcmp(popped, payload, sizeof(kAck)) == 0);
     CHECK(IwanNtSessionParseAck(popped, poppedLength, &ack) == IwanNtSessionOk);
-    /* Machine-order words: 00 09 reads as 0x0900, e4 97 77 30 as 0x307797e4. */
-    CHECK(ack.Sid == 0x0900u);
-    CHECK(ack.Token == 0x307797e4u);
+    /* Network order: 00 09 is sid 9, e4 97 77 30 is token 0xe4977730. */
+    CHECK(ack.Sid == 0x0009u);
+    CHECK(ack.Token == 0xe4977730u);
     CHECK(ack.Mtu == 1400u);
     CHECK(ack.Encrypted == 1u);
 
@@ -170,6 +170,51 @@ main(void)
     CHECK(gDeliveredLength == innerLength);
     CHECK(memcmp(gDelivered, inner, innerLength) == 0);
     CHECK(gIngress.Counters.Delivered == 1);
+
+    /*
+     * Step 4b: a second route is a second session in the same ingress. A frame
+     * for it must be refused on route 0 and delivered on route 1, so the
+     * pipeline really keys by route rather than by whichever session arrived
+     * last.
+     */
+    {
+        uint8_t altKey[8] = { 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98 };
+        IWAN_NT_INGRESS_SESSION alt;
+        IWAN_NT_FRAME_HEADER altHeader;
+
+        memset(&alt, 0, sizeof(alt));
+        alt.RouteIndex = 1;
+        alt.Sid = 0x0021u;
+        alt.Token = 0x10203040u;
+        alt.Encrypted = 1;
+        memcpy(alt.Key, altKey, sizeof(altKey));
+        IwanNtIngressSetSession(&gIngress, &alt);
+
+        memset(&altHeader, 0, sizeof(altHeader));
+        altHeader.Type = IWAN_NT_TYPE_DATA_ENC;
+        altHeader.Encrypt = 1;
+        altHeader.Sid = alt.Sid;
+        altHeader.Token = alt.Token;
+
+        CHECK(IwanNtFrameSeal(payload, sizeof(payload), inner, innerLength,
+                              &altHeader, altKey, &payloadLength) ==
+              IwanNtFrameOk);
+        gDeliveredCalls = 0;
+        CHECK(IwanNtIngressReceiveRoute(&gIngress, 0u, payload, payloadLength)
+              == IwanNtIngressDroppedMalformed);
+        CHECK(gDeliveredCalls == 0);
+
+        CHECK(IwanNtFrameSeal(payload, sizeof(payload), inner, innerLength,
+                              &altHeader, altKey, &payloadLength) ==
+              IwanNtFrameOk);
+        CHECK(IwanNtIngressReceiveRoute(&gIngress, 1u, payload, payloadLength)
+              == IwanNtIngressDelivered);
+        CHECK(gDeliveredCalls == 1);
+        CHECK(gDeliveredFamily == 4u);
+        CHECK(gDeliveredLength == innerLength);
+        CHECK(memcmp(gDelivered, inner, innerLength) == 0);
+        CHECK(gIngress.Counters.Delivered == 2);
+    }
 
     /* Step 5: the counters must still reconcile with what was received. */
     {
@@ -213,14 +258,14 @@ main(void)
         closed[1] = 0;
         /*
          * The peer identifies the session in every control frame, and it writes the
-         * identifiers as machine-order words, so they go back out little endian.
+         * identifiers in network order, so they go back out big endian.
          */
-        closed[2] = (uint8_t)(ack.Sid & 0xFFu);
-        closed[3] = (uint8_t)((ack.Sid >> 8) & 0xFFu);
-        closed[4] = (uint8_t)(ack.Token & 0xFFu);
-        closed[5] = (uint8_t)((ack.Token >> 8) & 0xFFu);
-        closed[6] = (uint8_t)((ack.Token >> 16) & 0xFFu);
-        closed[7] = (uint8_t)((ack.Token >> 24) & 0xFFu);
+        closed[2] = (uint8_t)((ack.Sid >> 8) & 0xFFu);
+        closed[3] = (uint8_t)(ack.Sid & 0xFFu);
+        closed[4] = (uint8_t)((ack.Token >> 24) & 0xFFu);
+        closed[5] = (uint8_t)((ack.Token >> 16) & 0xFFu);
+        closed[6] = (uint8_t)((ack.Token >> 8) & 0xFFu);
+        closed[7] = (uint8_t)(ack.Token & 0xFFu);
         closed[23] = 0x11;   /* a signature byte: the ingress does not judge them */
         gDeliveredCalls = 0;
         CHECK(IwanNtIngressReceive(&gIngress, closed, 24u) ==
@@ -274,8 +319,9 @@ main(void)
     /* Step 9: clearing the session must also wipe the stored key. */
     IwanNtIngressClearSession(&gIngress);
     for (index = 0; index < IWAN_NT_FRAME_KEY_LEN; index++) {
-        CHECK(gIngress.Session.Key[index] == 0);
+        CHECK(gIngress.Routes[0].Session.Key[index] == 0);
     }
+    CHECK(gIngress.Routes[0].Valid == 0);
 
     if (Failures != 0) {
         printf("pipeline: %d failures\n", Failures);

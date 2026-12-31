@@ -96,15 +96,15 @@ TestHeaderRoundTrip(void)
 
     IwanNtFrameHeaderEncode(raw, &header);
 
-    /* Little-endian on the wire: sid 0x1234 -> 34 12, token -> 78 56 34 12. */
+    /* Network order on the wire: sid 0x1234 -> 12 34, token -> 12 34 56 78. */
     CHECK_EQ(raw[0], 0x18);
     CHECK_EQ(raw[1], 0x01);
-    CHECK_EQ(raw[2], 0x34);
-    CHECK_EQ(raw[3], 0x12);
-    CHECK_EQ(raw[4], 0x78);
-    CHECK_EQ(raw[5], 0x56);
-    CHECK_EQ(raw[6], 0x34);
-    CHECK_EQ(raw[7], 0x12);
+    CHECK_EQ(raw[2], 0x12);
+    CHECK_EQ(raw[3], 0x34);
+    CHECK_EQ(raw[4], 0x12);
+    CHECK_EQ(raw[5], 0x34);
+    CHECK_EQ(raw[6], 0x56);
+    CHECK_EQ(raw[7], 0x78);
 
     CHECK_EQ(IwanNtFrameHeaderDecode(raw, sizeof(raw), &decoded), IwanNtFrameOk);
     CHECK_EQ(decoded.Type, header.Type);
@@ -270,8 +270,8 @@ SealOpenRoundTrip(uint8_t type, int expectEncrypt, int v6)
     CHECK_EQ(payloadLen, innerLen + IWAN_NT_FRAME_HDR_LEN);
     CHECK_EQ(payload[0], type);
     CHECK_EQ(payload[1], expectEncrypt ? 1 : 0);
-    CHECK_EQ(payload[2], 0xff);
-    CHECK_EQ(payload[3], 0x00);
+    CHECK_EQ(payload[2], 0x00);
+    CHECK_EQ(payload[3], 0xff);
 
     if (expectEncrypt) {
         for (i = 0; i < innerLen; i++) {

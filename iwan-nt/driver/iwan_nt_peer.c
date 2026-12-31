@@ -68,6 +68,21 @@ IwanNtPeerSetSalt(
     return CopyName(Handshake->Salt, sizeof(Handshake->Salt), Salt);
 }
 
+int
+IwanNtPeerSetRoute(
+    IWAN_NT_PEER *Handshake,
+    uint32_t RouteIndex,
+    uint32_t AggregationId
+    )
+{
+    if (Handshake == NULL) {
+        return 0;
+    }
+    Handshake->RouteIndex = RouteIndex;
+    Handshake->AggregationId = AggregationId;
+    return 1;
+}
+
 void
 IwanNtPeerGetLease(
     const IWAN_NT_PEER *Handshake,
@@ -182,6 +197,7 @@ IwanNtPeerTick(
         open.Password = Handshake->Password;
         open.Salt = Handshake->Salt;
         open.Mtu = Handshake->Mtu;
+        open.AggregationId = Handshake->AggregationId;
 
         result = IwanNtSessionBuildOpen(&open, Buffer, Capacity, Length);
         if (result != IwanNtSessionOk) {

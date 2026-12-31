@@ -181,12 +181,12 @@ BuildControl(
     memset(Out, 0, total);
     Out[0] = Type;
     Out[1] = 0;
-    Out[2] = (uint8_t)(TEST_SID & 0xff);
-    Out[3] = (uint8_t)((TEST_SID >> 8) & 0xff);
-    Out[4] = (uint8_t)(TEST_TOKEN & 0xff);
-    Out[5] = (uint8_t)((TEST_TOKEN >> 8) & 0xff);
-    Out[6] = (uint8_t)((TEST_TOKEN >> 16) & 0xff);
-    Out[7] = (uint8_t)((TEST_TOKEN >> 24) & 0xff);
+    Out[2] = (uint8_t)((TEST_SID >> 8) & 0xff);
+    Out[3] = (uint8_t)(TEST_SID & 0xff);
+    Out[4] = (uint8_t)((TEST_TOKEN >> 24) & 0xff);
+    Out[5] = (uint8_t)((TEST_TOKEN >> 16) & 0xff);
+    Out[6] = (uint8_t)((TEST_TOKEN >> 8) & 0xff);
+    Out[7] = (uint8_t)(TEST_TOKEN & 0xff);
     for (i = 0; i < IWAN_NT_CONTROL_SIGNATURE_LEN; i++) {
         Out[8 + i] = (uint8_t)(0x60 + i);
     }
@@ -412,6 +412,238 @@ TestSessionMismatch(void)
     CHECK_EQ(gSink.Calls, 0);
 }
 
+/*
+ * Two routes sharing one Sid.
+ *
+ * The session key is (RouteIndex, Sid), not Sid alone: a frame must be judged
+ * by the session of the route it arrived on, so neither route can claim the
+ * other's frames even though the identifiers collide. RouteIndex 0 keeps the
+ * historical single-route meaning (IwanNtIngressReceive is route 0).
+ */
+static void
+TestRouteKey(void)
+{
+    IWAN_NT_INGRESS ingress;
+    IWAN_NT_INGRESS_SESSION route0;
+    IWAN_NT_INGRESS_SESSION route1;
+    IWAN_NT_INGRESS_SESSION copy;
+    IWAN_NT_FRAME_HEADER header;
+    uint8_t inner[256];
+    size_t innerLength;
+    uint8_t frame[512];
+    size_t frameLength;
+
+    innerLength = BuildIpv4(inner, sizeof(inner), 16);
+    CHECK(innerLength > 0);
+
+    memset(&route0, 0, sizeof(route0));
+    route0.RouteIndex = 0;
+    route0.Sid = TEST_SID;
+    route0.Token = TEST_TOKEN;
+    route0.Encrypted = 0;
+
+    memset(&route1, 0, sizeof(route1));
+    route1.RouteIndex = 1;
+    route1.Sid = TEST_SID;          /* same sid on purpose */
+    route1.Token = TEST_TOKEN + 1u;
+    route1.Encrypted = 0;
+
+    IwanNtIngressInitialize(&ingress);
+    CHECK_EQ(IwanNtRingInitialize(&gRing, gRingBuffer, sizeof(gRingBuffer)),
+             IwanNtRingOk);
+    IwanNtIngressAttach(&ingress, &gRing, FakeSink, NULL);
+    IwanNtIngressSetSession(&ingress, &route0);
+    IwanNtIngressSetSession(&ingress, &route1);
+
+    /* Both slots are addressable and each knows its own route. */
+    memset(&copy, 0, sizeof(copy));
+    CHECK_EQ(IwanNtIngressGetSession(&ingress, 0u, &copy), 1);
+    CHECK_EQ(copy.Token, TEST_TOKEN);
+    CHECK_EQ(copy.RouteIndex, 0u);
+    CHECK_EQ(IwanNtIngressGetSession(&ingress, 1u, &copy), 1);
+    CHECK_EQ(copy.Token, TEST_TOKEN + 1u);
+    CHECK_EQ(copy.RouteIndex, 1u);
+    /* A route with no session is reported as such rather than fabricated. */
+    CHECK_EQ(IwanNtIngressGetSession(&ingress, 2u, &copy), 0);
+    CHECK_EQ(IwanNtIngressAnySession(&ingress), 1);
+
+    /* A frame sealed for route 0's session lands on route 0 only. */
+    header.Type = IWAN_NT_TYPE_DATA;
+    header.Encrypt = 0;
+    header.Sid = TEST_SID;
+    header.Token = TEST_TOKEN;
+    CHECK(IwanNtFrameSeal(frame, sizeof(frame), inner, innerLength, &header,
+                          kKey, &frameLength) == IwanNtFrameOk);
+
+    gSink.Calls = 0;
+    CHECK_EQ(IwanNtIngressReceiveRoute(&ingress, 1u, frame, frameLength),
+             IwanNtIngressDroppedMalformed);
+    CHECK_EQ(gSink.Calls, 0);
+    CHECK_EQ(IwanNtIngressReceiveRoute(&ingress, 0u, frame, frameLength),
+             IwanNtIngressDelivered);
+    CHECK_EQ(gSink.Calls, 1);
+
+    /* And a frame sealed for route 1's session does not pass on route 0. */
+    header.Token = TEST_TOKEN + 1u;
+    CHECK(IwanNtFrameSeal(frame, sizeof(frame), inner, innerLength, &header,
+                          kKey, &frameLength) == IwanNtFrameOk);
+
+    gSink.Calls = 0;
+    CHECK_EQ(IwanNtIngressReceiveRoute(&ingress, 0u, frame, frameLength),
+             IwanNtIngressDroppedMalformed);
+    CHECK_EQ(gSink.Calls, 0);
+    CHECK_EQ(IwanNtIngressReceiveRoute(&ingress, 1u, frame, frameLength),
+             IwanNtIngressDelivered);
+    CHECK_EQ(gSink.Calls, 1);
+
+    /* A route with no session refuses DATA even while another route is up. */
+    CHECK_EQ(IwanNtIngressReceiveRoute(&ingress, 2u, frame, frameLength),
+             IwanNtIngressDroppedNoSession);
+    CHECK_EQ(ingress.Counters.DroppedNoSession, 1);
+    CHECK_EQ(gSink.Calls, 1);
+
+    /*
+     * Clearing one route must leave the other one accepting, and the empty
+     * route must still queue the handshake answer that will create its
+     * session: that answer arrives before the route has anything installed.
+     */
+    IwanNtIngressClearSessionAt(&ingress, 1u);
+    CHECK_EQ(IwanNtIngressGetSession(&ingress, 1u, &copy), 0);
+    gSink.Calls = 0;
+    CHECK_EQ(IwanNtIngressReceiveRoute(&ingress, 1u, frame, frameLength),
+             IwanNtIngressDroppedNoSession);
+
+    /* Reseal for route 0's session; route 0 must keep accepting. */
+    header.Token = TEST_TOKEN;
+    CHECK(IwanNtFrameSeal(frame, sizeof(frame), inner, innerLength, &header,
+                          kKey, &frameLength) == IwanNtFrameOk);
+    CHECK_EQ(IwanNtIngressReceiveRoute(&ingress, 0u, frame, frameLength),
+             IwanNtIngressDelivered);
+    CHECK_EQ(gSink.Calls, 1);
+
+    /*
+     * The emptied route must still queue the handshake answer that will create
+     * its session: that answer necessarily arrives before the route has one.
+     */
+    {
+        uint8_t ack[64];
+        size_t ackLength = BuildControl(ack, sizeof(ack),
+                                        IWAN_NT_TYPE_OPEN_ACK, 0);
+
+        CHECK(ackLength > 0);
+        CHECK_EQ(IwanNtIngressReceiveRoute(&ingress, 1u, ack, ackLength),
+                 IwanNtIngressQueuedControl);
+        CHECK_EQ(ingress.Counters.QueuedControl, 1);
+    }
+
+    /* The route 0 wrapper must behave like the explicit route 0 call. */
+    gSink.Calls = 0;
+    CHECK_EQ(IwanNtIngressReceive(&ingress, frame, frameLength),
+             IwanNtIngressDelivered);
+    CHECK_EQ(gSink.Calls, 1);
+
+    /* Clearing everything empties every slot, keys included. */
+    {
+        IWAN_NT_INGRESS_SESSION keyed;
+
+        memset(&keyed, 0, sizeof(keyed));
+        keyed.RouteIndex = 1;
+        keyed.Sid = TEST_SID;
+        keyed.Token = TEST_TOKEN;
+        keyed.Encrypted = 1;
+        memcpy(keyed.Key, kKey, sizeof(kKey));
+        IwanNtIngressSetSession(&ingress, &keyed);
+        CHECK_EQ(ingress.Routes[1].Session.Key[0], kKey[0]);
+    }
+    IwanNtIngressClearSession(&ingress);
+    CHECK_EQ(IwanNtIngressAnySession(&ingress), 0);
+    CHECK_EQ(IwanNtIngressGetSession(&ingress, 0u, &copy), 0);
+    CHECK_EQ(ingress.Routes[1].Valid, 0);
+    CHECK_EQ(ingress.Routes[1].Session.Key[0], 0);
+}
+
+/*
+ * Same sid and token on two routes, different keys.
+ *
+ * The pair is legal: the server hands out session identifiers per route, and
+ * nothing says two routes cannot be given the same words. What must never
+ * happen is one route decrypting the other route frame: the route key selects
+ * the bytes, and a frame sealed with the other route key has to fail the inner
+ * packet check instead of being delivered.
+ */
+static void
+TestRouteKeyDecrypt(void)
+{
+    IWAN_NT_INGRESS_SESSION route0;
+    IWAN_NT_INGRESS_SESSION route1;
+    IWAN_NT_FRAME_HEADER header;
+    uint8_t keyA[IWAN_NT_FRAME_KEY_LEN] =
+        { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    uint8_t keyB[IWAN_NT_FRAME_KEY_LEN] =
+        { 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x11 };
+    uint8_t inner[256];
+    size_t innerLength;
+    size_t payloadLength;
+
+    innerLength = BuildIpv4(inner, sizeof(inner), 32);
+    CHECK_EQ(innerLength, 52);
+
+    memset(&route0, 0, sizeof(route0));
+    route0.RouteIndex = 0;
+    route0.Sid = TEST_SID;
+    route0.Token = TEST_TOKEN;
+    route0.Encrypted = 1;
+    memcpy(route0.Key, keyA, sizeof(keyA));
+
+    route1 = route0;
+    route1.RouteIndex = 1;
+    memcpy(route1.Key, keyB, sizeof(keyB));
+
+    IwanNtIngressInitialize(&gIngress);
+    IwanNtIngressAttach(&gIngress, NULL, FakeSink, NULL);
+    IwanNtIngressSetSession(&gIngress, &route0);
+    IwanNtIngressSetSession(&gIngress, &route1);
+
+    memset(&header, 0, sizeof(header));
+    header.Type = IWAN_NT_TYPE_DATA_ENC;
+    header.Encrypt = 1;
+    header.Sid = TEST_SID;
+    header.Token = TEST_TOKEN;
+
+    /*
+     * Receive transforms the payload in place, so the frame is resealed before
+     * every attempt; a second look at the same buffer would read plaintext.
+     * Sealed with route 0 key: only route 0 turns it back into IPv4.
+     */
+    CHECK(IwanNtFrameSeal(gPayload, sizeof(gPayload), inner, innerLength,
+                          &header, keyA, &payloadLength) == IwanNtFrameOk);
+    gSink.Calls = 0;
+    CHECK_EQ(IwanNtIngressReceiveRoute(&gIngress, 0u, gPayload, payloadLength),
+             IwanNtIngressDelivered);
+    CHECK_EQ(gSink.Calls, 1);
+    CHECK_EQ(gSink.LastLength, innerLength);
+    CHECK_EQ(memcmp(gSink.Last, inner, innerLength), 0);
+
+    CHECK(IwanNtFrameSeal(gPayload, sizeof(gPayload), inner, innerLength,
+                          &header, keyA, &payloadLength) == IwanNtFrameOk);
+    CHECK_EQ(IwanNtIngressReceiveRoute(&gIngress, 1u, gPayload, payloadLength),
+             IwanNtIngressDroppedBadInner);
+    CHECK_EQ(gSink.Calls, 1);
+
+    /* And the other way round. */
+    CHECK(IwanNtFrameSeal(gPayload, sizeof(gPayload), inner, innerLength,
+                          &header, keyB, &payloadLength) == IwanNtFrameOk);
+    gSink.Calls = 0;
+    CHECK_EQ(IwanNtIngressReceiveRoute(&gIngress, 1u, gPayload, payloadLength),
+             IwanNtIngressDelivered);
+    CHECK_EQ(gSink.Calls, 1);
+
+    CHECK(IwanNtFrameSeal(gPayload, sizeof(gPayload), inner, innerLength,
+                          &header, keyB, &payloadLength) == IwanNtFrameOk);
+    CHECK_EQ(IwanNtIngressReceiveRoute(&gIngress, 0u, gPayload, payloadLength),
+             IwanNtIngressDroppedBadInner);
+    CHECK_EQ(gSink.Calls, 1);
+}
 static void
 TestBadInner(void)
 {
@@ -574,12 +806,12 @@ TestUnhandledClasses(void)
 
     memset(unknown, 0, sizeof(unknown));
     unknown[0] = 0x29;
-    unknown[2] = (uint8_t)(TEST_SID & 0xff);
-    unknown[3] = (uint8_t)((TEST_SID >> 8) & 0xff);
-    unknown[4] = (uint8_t)(TEST_TOKEN & 0xff);
-    unknown[5] = (uint8_t)((TEST_TOKEN >> 8) & 0xff);
-    unknown[6] = (uint8_t)((TEST_TOKEN >> 16) & 0xff);
-    unknown[7] = (uint8_t)((TEST_TOKEN >> 24) & 0xff);
+    unknown[2] = (uint8_t)((TEST_SID >> 8) & 0xff);
+    unknown[3] = (uint8_t)(TEST_SID & 0xff);
+    unknown[4] = (uint8_t)((TEST_TOKEN >> 24) & 0xff);
+    unknown[5] = (uint8_t)((TEST_TOKEN >> 16) & 0xff);
+    unknown[6] = (uint8_t)((TEST_TOKEN >> 8) & 0xff);
+    unknown[7] = (uint8_t)(TEST_TOKEN & 0xff);
     memcpy(gPayload, unknown, sizeof(unknown));
     CHECK_EQ(IwanNtIngressReceive(&gIngress, gPayload, sizeof(unknown)),
              IwanNtIngressDroppedUnknown);
@@ -710,6 +942,8 @@ main(void)
     TestDataIpv6();
     TestEncryptedData();
     TestSessionMismatch();
+    TestRouteKey();
+    TestRouteKeyDecrypt();
     TestBadInner();
     TestControlQueue();
     TestControlNoRing();

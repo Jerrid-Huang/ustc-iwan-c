@@ -5,6 +5,23 @@
 #include "iwan_nt_string.h"
 
 #define IWAN_NT_TAG_SCRATCH 'tcSI'
+#define IWAN_NT_TAG_SCHED 'cdHS'
+
+/*
+ * The route bound, the receive table bound and the ABI bound are three
+ * independent constants because they live in three layers; a mismatch would let
+ * a valid control request install a session no receive path can address.
+ */
+_Static_assert(IWAN_NT_MAX_ROUTES == IWAN_NT_ROUTE_MAX,
+               "transport and route table bounds differ");
+_Static_assert(IWAN_NT_MAX_ROUTES == IWAN_NT_INGRESS_ROUTE_MAX,
+               "transport and ingress route bounds differ");
+_Static_assert(IWAN_NT_MAX_ROUTES == IWAN_NT_CREDENTIALS_ROUTE_MAX,
+               "transport and credentials route bounds differ");
+_Static_assert(IWAN_NT_MAX_ROUTES == IWAN_NT_AGG_ROUTES,
+               "transport and scheduler route bounds differ");
+_Static_assert(sizeof(IWAN_NT_AGG_SNAPSHOT) == IWAN_NT_AGG_STATS_STRUCT_SIZE,
+               "aggregate stats ABI size changed");
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static uint64_t
@@ -17,13 +34,36 @@ IwanNtTransportNowMicros(VOID);
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static VOID
 IwanNtTransportApplyPeerStateLocked(
-    _Inout_ PIWAN_NT_TRANSPORT Transport
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _Inout_ PIWAN_NT_TRANSPORT_SLOT Slot
     );
 
 _IRQL_requires_(DISPATCH_LEVEL)
 static VOID
 IwanNtTransportPeerTimerCallback(
     _In_ PIWAN_NT_TIMER Timer
+    );
+
+/* Receives the decrypted inner packet before the ingress delivers it. */
+static VOID
+IwanNtTransportAggNoteThunk(
+    _In_opt_ void *Context,
+    _In_reads_bytes_(Length) const uint8_t *Inner,
+    _In_ size_t Length,
+    _In_ unsigned Family,
+    _In_ uint32_t RouteIndex
+    );
+
+static VOID
+IwanNtTransportFreeSched(
+    _Inout_ PIWAN_NT_TRANSPORT Transport
+    );
+
+/* Marks one route dead in the scheduler and drops its flows and counters. */
+static VOID
+IwanNtTransportAggPurge(
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex
     );
 
 /*
@@ -43,11 +83,13 @@ IwanNtTransportReceiveFlush(
 }
 
 /*
- * Adapter from the WSK datagram callback to the receive pipeline.
+ * Adapter from one slot WSK datagram callback to the receive pipeline.
  *
- * IRQL: <= DISPATCH_LEVEL, inside the datagram receive lock. The pipeline
+ * IRQL: <= DISPATCH_LEVEL, inside that datagram receive lock. The pipeline
  * transforms the payload in place and never blocks, so this stays a straight
- * call; the counters it updates are read-only to everyone else here.
+ * call; the counters it updates are read-only to everyone else here. The slot is
+ * the callback context, so every datagram is attributed to the route whose
+ * socket carried it instead of to whichever peer happens to be running.
  */
 static BOOLEAN
 IwanNtTransportReceiveChunk(
@@ -58,7 +100,8 @@ IwanNtTransportReceiveChunk(
     _In_opt_ void *Reference
     )
 {
-    PIWAN_NT_TRANSPORT transport = (PIWAN_NT_TRANSPORT)Context;
+    PIWAN_NT_TRANSPORT_SLOT slot = (PIWAN_NT_TRANSPORT_SLOT)Context;
+    PIWAN_NT_TRANSPORT transport;
     IWAN_NT_RECEIVE_VIEW view;
     WSK_BUF buffer;
     PUCHAR contiguous = NULL;
@@ -67,12 +110,13 @@ IwanNtTransportReceiveChunk(
     BOOLEAN direct;
     ULONGLONG rxStart;
 
-    if (transport == NULL || Mdl == NULL) {
+    if (slot == NULL || Mdl == NULL || slot->Owner == NULL) {
         return FALSE;
     }
+    transport = slot->Owner;
     rxStart = KeQueryInterruptTime();
     if (Length == 0 || Length > IWAN_NT_SCRATCH_BYTES) {
-        /* Beyond the transform's working size: counted as an oversize drop by
+        /* Beyond the transform working size: counted as an oversize drop by
          * the socket layer, so the reference stays with the caller. */
         return FALSE;
     }
@@ -80,8 +124,8 @@ IwanNtTransportReceiveChunk(
     /*
      * The frame transform works in place, so it needs the whole datagram under
      * one pointer. When the provider handed us one contiguous run we use it as
-     * is and point NDIS at it; otherwise we copy into the scratch buffer and
-     * tell the sink to copy into its own slot.
+     * is and point NDIS at it; otherwise we copy into this slot scratch buffer
+     * and tell the sink to copy into its own slot.
      */
     /*
      * WSK_BUF.Offset is a ULONG while the callback hands out SIZE_T, so the
@@ -97,12 +141,12 @@ IwanNtTransportReceiveChunk(
     } else {
         size_t copied = 0;
 
-        if (transport->Scratch == NULL ||
-            !IwanNtWskDatagramCopyBuffer(&buffer, transport->Scratch,
-                                         transport->ScratchCapacity, &copied)) {
+        if (slot->Scratch == NULL ||
+            !IwanNtWskDatagramCopyBuffer(&buffer, slot->Scratch,
+                                         slot->ScratchCapacity, &copied)) {
             return FALSE;
         }
-        payload = transport->Scratch;
+        payload = slot->Scratch;
         Length = copied;
     }
 
@@ -113,65 +157,84 @@ IwanNtTransportReceiveChunk(
     view.Taken = FALSE;
 
     /*
-     * The control plane replaces the session at PASSIVE_LEVEL while datagrams
+     * The control plane replaces a session at PASSIVE_LEVEL while datagrams
      * keep arriving, so the pipeline read needs the same lock the writers take.
      */
     KeAcquireSpinLock(&transport->SessionLock, &oldIrql);
 
     /*
-     * Control frames feed the peer and stop there: they are the handshake, not
-     * payload. Everything else goes down the data pipeline.
+     * Control frames feed the handshake of the route they arrived on and stop
+     * there: they are the handshake, not payload. Everything else goes down the
+     * data pipeline under the same route key.
      */
-    if (transport->PeerReady &&
-        IwanNtPeerWantsFrame(&transport->Peer, payload, Length)) {
+    if (slot->PeerReady &&
+        IwanNtPeerWantsFrame(&slot->Peer, payload, Length)) {
         (VOID)IwanNtPeerOnFrame(
-            &transport->Peer, payload, Length, IwanNtTransportNowMs(),
+            &slot->Peer, payload, Length, IwanNtTransportNowMs(),
             IwanNtTransportNowMicros());
-        IwanNtTransportApplyPeerStateLocked(transport);
+        IwanNtTransportApplyPeerStateLocked(transport, slot);
     } else {
         (VOID)IwanNtIngressReceiveWithView(
-            &transport->Ingress, payload, Length, direct ? &view : NULL);
+            &transport->Ingress, slot->RouteIndex,
+            payload, Length, direct ? &view : NULL);
     }
-
-    KeReleaseSpinLock(&transport->SessionLock, oldIrql);
-    IwanNtTransportDeliverSession(transport);
 
     /*
      * Decapsulation plus the indication, per datagram. Together with the send
      * side numbers this says whether the receive half leaves anything on the
-     * table worth attacking (see docs/throughput.md).
+     * table worth attacking (see docs/throughput.md). Two slots can be here at
+     * once, so the update stays inside the lock that serializes them.
      */
     transport->CostRx += (KeQueryInterruptTime() - rxStart);
     transport->CostRxCount++;
+
+    KeReleaseSpinLock(&transport->SessionLock, oldIrql);
+    IwanNtTransportDeliverSession(transport);
 
     if (!view.Taken) {
         /* Nothing downstream bound this datagram, so the reference is ours to
          * give back. Doing it after the lock keeps the provider call out of the
          * session critical section. */
-        IwanNtWskDatagramReleaseReceive(&transport->Datagram, Reference);
+        IwanNtWskDatagramReleaseReceive(&slot->Datagram, Reference);
         return TRUE;
     }
     return TRUE;
 }
 
 /*
- * Pool callback: hand one prepared batch to the socket.
+ * Pool callback: hand one prepared batch to the socket of its route.
  *
- * IRQL: <= DISPATCH_LEVEL, called from the send path.
+ * IRQL: <= DISPATCH_LEVEL, called from the send path. The route is the tag the
+ * pool carried from the frame; it selects both the socket and the endpoint, so
+ * a provider call can never mix two routes.
  */
 static NTSTATUS
 IwanNtTransportSubmitSend(
     _In_opt_ void *Context,
+    _In_ uint32_t RouteIndex,
     _In_ PWSK_BUF_LIST List,
     _In_ ULONG Messages,
-    _In_ const IWAN_NT_SOCKADDR *Remote,
     _In_ PIRP Irp
     )
 {
-    PIWAN_NT_WSK_DATAGRAM datagram = (PIWAN_NT_WSK_DATAGRAM)Context;
+    PIWAN_NT_TRANSPORT transport = (PIWAN_NT_TRANSPORT)Context;
+    PIWAN_NT_TRANSPORT_SLOT slot;
 
+    if (transport == NULL || RouteIndex >= IWAN_NT_MAX_ROUTES) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    slot = &transport->Slots[RouteIndex];
+    /*
+     * SET_PEER writes the address before it marks the slot as addressed, and a
+     * replacement can only come from PASSIVE_LEVEL. A submit that catches the
+     * old bytes sends to the old endpoint, which is what a peer change means;
+     * this is the same race the single-route pool had with its one remote.
+     */
+    if (transport->Routes.Slots[RouteIndex].PeerSet == 0) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     return IwanNtWskDatagramSubmitSendList(
-        datagram, List, Messages, Remote, Irp);
+        &slot->Datagram, List, Messages, &slot->Remote, Irp);
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -204,44 +267,108 @@ IwanNtTransportNowMicros(VOID)
 }
 
 /*
- * Mirror the peer state into the data path.
+ * Mirror one slot peer state into the data path and the route table.
  *
  * IRQL: <= DISPATCH_LEVEL, session lock held.
- * The peer is the only writer of the session while it runs: when it comes up the
- * sid/token/key are installed, and when it drops they are cleared, so a stale
- * session can never encrypt with a key the server has forgotten.
+ * The peer is the only writer of its route session while it runs: when it
+ * comes up the sid/token/key are installed under that route index, and when it
+ * drops they are cleared, so a stale session can never encrypt with a key the
+ * server has forgotten. The other routes are untouched.
  */
 static VOID
 IwanNtTransportApplyPeerStateLocked(
-    _Inout_ PIWAN_NT_TRANSPORT Transport
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _Inout_ PIWAN_NT_TRANSPORT_SLOT Slot
     )
 {
     IWAN_NT_INGRESS_SESSION session;
+    IWAN_NT_INGRESS_SESSION installed;
+    uint32_t route;
+    BOOLEAN anyReady;
+    BOOLEAN anyUp;
 
-    if (Transport->Peer.State == IwanNtPeerUp) {
+    if (Slot->Peer.State == IwanNtPeerUp) {
         IwanNtMemZero(&session, sizeof(session));
-        session.Sid = Transport->Peer.Sid;
-        session.Token = Transport->Peer.Token;
-        session.Encrypted = (int)Transport->Peer.Encrypted;
-        IwanNtMemCopy(session.Key, Transport->Peer.Key, sizeof(session.Key));
+        session.RouteIndex = Slot->RouteIndex;
+        session.Sid = Slot->Peer.Sid;
+        session.Token = Slot->Peer.Token;
+        session.Encrypted = (int)Slot->Peer.Encrypted;
+        IwanNtMemCopy(session.Key, Slot->Peer.Key, sizeof(session.Key));
 
-        if (Transport->Ingress.SessionValid == 0 ||
-            Transport->Ingress.Session.Sid != session.Sid ||
-            Transport->Ingress.Session.Token != session.Token) {
+        if (!IwanNtIngressGetSession(&Transport->Ingress, Slot->RouteIndex,
+                                     &installed) ||
+            installed.Sid != session.Sid ||
+            installed.Token != session.Token) {
             (VOID)IwanNtIngressSetSession(&Transport->Ingress, &session);
         }
-    } else if (Transport->Ingress.SessionValid != 0) {
-        IwanNtIngressClearSession(&Transport->Ingress);
+        IwanNtRouteSetSession(&Transport->Routes, Slot->RouteIndex, 1);
+    } else {
+        if (IwanNtIngressGetSession(&Transport->Ingress, Slot->RouteIndex,
+                                    &installed)) {
+            IwanNtIngressClearSessionAt(&Transport->Ingress,
+                                        Slot->RouteIndex);
+        }
+        IwanNtRouteSetSession(&Transport->Routes, Slot->RouteIndex, 0);
     }
 
     /*
-     * Tell the adapter about the handshake's session. A control-plane
-     * SET_SESSION reports through the control device instead, so only a running
-     * peer is allowed to drive the link here: otherwise every timer tick of an
-     * idle peer would clear the link a SET_SESSION had just raised.
+     * Mirror the route into the scheduler (SessionLock -> AggLock). The ECHO
+     * measurement is the only RTT the driver has; a SET_AGG_ROUTE value
+     * overrides it until it is cleared. Going down purges that route's flows
+     * and resets its rate and backlog counters.
      */
-    if (Transport->PeerReady) {
-        LONG valid = (Transport->Peer.State == IwanNtPeerUp) ? 1 : 0;
+    {
+        KIRQL aggIrql;
+        uint32_t rtt;
+        uint16_t weight;
+        ULONG live = 0;
+        BOOLEAN up = (BOOLEAN)(Slot->Peer.State == IwanNtPeerUp);
+
+        KeAcquireSpinLock(&Transport->AggLock, &aggIrql);
+        Transport->AggEchoUs[Slot->RouteIndex] = Slot->Peer.DelayCurrent;
+        if (Transport->SchedReady) {
+            if (up != FALSE) {
+                rtt = Transport->AggRttUs[Slot->RouteIndex] != 0u
+                    ? Transport->AggRttUs[Slot->RouteIndex]
+                    : Transport->AggEchoUs[Slot->RouteIndex];
+                weight = Transport->AggWeight[Slot->RouteIndex] != 0u
+                    ? Transport->AggWeight[Slot->RouteIndex] : 1u;
+                IwanNtSchedSetRoute(&Transport->Sched, Slot->RouteIndex, rtt,
+                                    weight, 1);
+            } else if (Transport->Sched.Route[Slot->RouteIndex].Live != 0u) {
+                IwanNtSchedRouteDown(&Transport->Sched, Slot->RouteIndex);
+            }
+            for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+                if (Transport->Sched.Route[route].Live != 0u) {
+                    live++;
+                }
+            }
+            InterlockedExchange(&Transport->AggLiveRoutes, (LONG)live);
+        }
+        KeReleaseSpinLock(&Transport->AggLock, aggIrql);
+    }
+
+    /*
+     * Tell the adapter whether any handshake has a session. Only a peer that is
+     * still running drives the link here: a STOP_PEER clears PeerReady before
+     * this runs, so it cannot drop a link that a manual SET_SESSION just raised
+     * (the old single-route comment explains why), and a backup route going down
+     * must not flap the link while another route stays up.
+     */
+    anyReady = FALSE;
+    anyUp = FALSE;
+    for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+        PIWAN_NT_TRANSPORT_SLOT probe = &Transport->Slots[route];
+
+        if (probe->PeerReady) {
+            anyReady = TRUE;
+            if (probe->Peer.State == IwanNtPeerUp) {
+                anyUp = TRUE;
+            }
+        }
+    }
+    if (anyReady) {
+        LONG valid = (anyUp != FALSE) ? 1 : 0;
 
         if (Transport->SessionNotified != valid) {
             Transport->SessionNotified = valid;
@@ -273,7 +400,7 @@ IwanNtTransportSetSessionCallback(
 {
     /*
      * Written once at initialize time, before the transport can receive
-     * anything; the reader is the timer at DISPATCH_LEVEL.
+     * anything; the readers are the receive path and the timers at DISPATCH.
      */
     Transport->SessionChanged = Callback;
     Transport->SessionChangedContext = Context;
@@ -282,11 +409,13 @@ IwanNtTransportSetSessionCallback(
 }
 
 /*
- * Peer clock.
+ * Peer clock for one slot.
  *
  * IRQL: DISPATCH_LEVEL.
  * The timer callback runs here, so it needs one place to read the monotonic
- * millisecond clock that is legal above PASSIVE.
+ * millisecond clock that is legal above PASSIVE. The timer is embedded in the
+ * slot, so the slot and its route come back from the timer pointer without a
+ * second argument.
  */
 _IRQL_requires_(DISPATCH_LEVEL)
 static VOID
@@ -294,31 +423,37 @@ IwanNtTransportPeerTimerCallback(
     _In_ PIWAN_NT_TIMER Timer
     )
 {
-    PIWAN_NT_TRANSPORT transport = (PIWAN_NT_TRANSPORT)
-        ((uint8_t *)Timer - offsetof(IWAN_NT_TRANSPORT, PeerTimer));
+    PIWAN_NT_TRANSPORT_SLOT slot = CONTAINING_RECORD(
+        Timer, IWAN_NT_TRANSPORT_SLOT, PeerTimer);
+    PIWAN_NT_TRANSPORT transport;
     KIRQL oldIrql;
     size_t length;
     NTSTATUS status;
     BOOLEAN again;
     BOOLEAN running;
 
+    if (slot->Owner == NULL) {
+        return;
+    }
+    transport = slot->Owner;
     length = 0;
     again = FALSE;
 
     KeAcquireSpinLock(&transport->SessionLock, &oldIrql);
-    if (transport->PeerReady &&
+    if (slot->PeerReady &&
         IwanNtPeerTick(
-            &transport->Peer,
+            &slot->Peer,
             IwanNtTransportNowMs(),
             IwanNtTransportNowMicros(),
-            transport->PeerScratch,
-            sizeof(transport->PeerScratch),
+            slot->PeerScratch,
+            sizeof(slot->PeerScratch),
             &length)) {
         /*
          * Hand the frame straight to the send pool. It carries its own header,
-         * so it goes out raw: the peer already sealed it.
+         * so it goes out raw: the peer already sealed it, on its own route.
          */
-        status = IwanNtTxSendRaw(&transport->Tx, transport->PeerScratch, length);
+        status = IwanNtTxSendRaw(&transport->Tx, slot->RouteIndex,
+                                 slot->PeerScratch, length);
         if (NT_SUCCESS(status)) {
             InterlockedIncrement64((volatile LONG64 *)&transport->ControlSent);
         } else {
@@ -327,11 +462,12 @@ IwanNtTransportPeerTimerCallback(
              * tick try again: a dropped keepalive is recoverable, a stuck timer
              * is not.
              */
-            InterlockedIncrement64((volatile LONG64 *)&transport->ControlSendFailed);
+            InterlockedIncrement64(
+                (volatile LONG64 *)&transport->ControlSendFailed);
         }
     }
-    IwanNtTransportApplyPeerStateLocked(transport);
-    again = transport->PeerReady;
+    IwanNtTransportApplyPeerStateLocked(transport, slot);
+    again = slot->PeerReady;
     KeReleaseSpinLock(&transport->SessionLock, oldIrql);
     IwanNtTransportDeliverSession(transport);
 
@@ -355,6 +491,71 @@ IwanNtTransportWaitForSends(
     ExRundownCompleted(&Transport->Rundown);
 }
 
+/*
+ * Start one slot socket: attach the receive path first (the socket enables
+ * the event callback inside Start, so a sink installed afterwards could race the
+ * first datagram), then start it and record the transition.
+ *
+ * IRQL: PASSIVE_LEVEL.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+IwanNtTransportStartSlot(
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _Inout_ PIWAN_NT_TRANSPORT_SLOT Slot
+    )
+{
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    IwanNtWskDatagramAttachReceive(
+        &Slot->Datagram,
+        IwanNtTransportReceiveChunk,
+        IwanNtTransportReceiveFlush,
+        Slot);
+
+    status = IwanNtWskDatagramStart(
+        &Slot->Datagram, &Transport->Wsk.ProviderNpi, Slot->SocketFamily);
+    if (!NT_SUCCESS(status)) {
+        IwanNtWskDatagramAttachReceive(
+            &Slot->Datagram, NULL, NULL, NULL);
+        return status;
+    }
+
+    IwanNtRouteSetSocket(&Transport->Routes, Slot->RouteIndex, 1);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Stop one slot socket and detach its receive path. The caller has already
+ * drained every send of the route; closing under an in-flight IRP is not
+ * recoverable. The route table only records the transition when the stop
+ * succeeded, so a failure leaves the slot visible to the next device stop.
+ *
+ * IRQL: PASSIVE_LEVEL.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+IwanNtTransportStopSlot(
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _Inout_ PIWAN_NT_TRANSPORT_SLOT Slot
+    )
+{
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    status = IwanNtWskDatagramStop(&Slot->Datagram);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    IwanNtWskDatagramAttachReceive(
+        &Slot->Datagram, NULL, NULL, NULL);
+    IwanNtRouteSetSocket(&Transport->Routes, Slot->RouteIndex, 0);
+    return STATUS_SUCCESS;
+}
+
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 IwanNtTransportInitialize(
@@ -363,6 +564,7 @@ IwanNtTransportInitialize(
     )
 {
     NTSTATUS status;
+    uint32_t route;
 
     PAGED_CODE();
 
@@ -374,7 +576,8 @@ IwanNtTransportInitialize(
     ExInitializeRundownProtection(&Transport->Rundown);
     KeInitializeSpinLock(&Transport->StateLock);
     KeInitializeSpinLock(&Transport->SessionLock);
-    IwanNtTimerInitialize(&Transport->PeerTimer, IwanNtTransportPeerTimerCallback);
+    KeInitializeSpinLock(&Transport->AggLock);
+    IwanNtRouteReset(&Transport->Routes);
     Transport->State = IwanNtTransportUninitialized;
     Transport->SendLimit = SendLimit;
 
@@ -383,36 +586,109 @@ IwanNtTransportInitialize(
         return status;
     }
 
-    Transport->SocketFamily = (uint16_t)AF_INET;
-    status = IwanNtWskDatagramInitialize(&Transport->Datagram);
-    if (!NT_SUCCESS(status)) {
-        IwanNtWskUninitialize(&Transport->Wsk);
-        return status;
+    /*
+     * One datagram object per route, initialized even when the slot is never
+     * used: Initialize only allocates the lifecycle IRP, and having all of them
+     * ready keeps the start and stop loops free of a second failure path.
+     */
+    for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+        PIWAN_NT_TRANSPORT_SLOT slot = &Transport->Slots[route];
+
+        slot->Owner = Transport;
+        slot->RouteIndex = route;
+        slot->SocketFamily = (uint16_t)AF_INET;
+        Transport->AggWeight[route] = 1u;
+        IwanNtTimerInitialize(&slot->PeerTimer,
+                              IwanNtTransportPeerTimerCallback);
+        status = IwanNtWskDatagramInitialize(&slot->Datagram);
+        if (!NT_SUCCESS(status)) {
+            while (route > 0) {
+                route--;
+                (VOID)IwanNtWskDatagramFinalize(
+                    &Transport->Slots[route].Datagram);
+            }
+            IwanNtWskUninitialize(&Transport->Wsk);
+            return status;
+        }
     }
 
     IwanNtIngressInitialize(&Transport->Ingress);
-    Transport->IngressAttached = FALSE;
 
     /*
-     * The scratch buffer is non-paged because the receive callback may run at
-     * DISPATCH_LEVEL; a paged buffer could not be touched there.
+     * The scratch buffers are non-paged because a receive callback may run at
+     * DISPATCH_LEVEL; a paged buffer could not be touched there. One slice per
+     * route: two callbacks can run on two CPUs at once, so a shared buffer would
+     * be written by both.
      */
     Transport->Scratch = (uint8_t *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, IWAN_NT_SCRATCH_BYTES, IWAN_NT_TAG_SCRATCH);
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)IWAN_NT_SCRATCH_BYTES * IWAN_NT_MAX_ROUTES,
+        IWAN_NT_TAG_SCRATCH);
     if (Transport->Scratch == NULL) {
-        (VOID)IwanNtWskDatagramFinalize(&Transport->Datagram);
+        for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+            (VOID)IwanNtWskDatagramFinalize(
+                &Transport->Slots[route].Datagram);
+        }
         IwanNtWskUninitialize(&Transport->Wsk);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     Transport->ScratchCapacity = IWAN_NT_SCRATCH_BYTES;
+    for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+        Transport->Slots[route].Scratch =
+            Transport->Scratch + (SIZE_T)route * IWAN_NT_SCRATCH_BYTES;
+        Transport->Slots[route].ScratchCapacity = IWAN_NT_SCRATCH_BYTES;
+    }
 
-    status = IwanNtTxInitialize(
-        &Transport->Tx, IwanNtTransportSubmitSend, &Transport->Datagram);
-    if (!NT_SUCCESS(status)) {
+    /*
+     * The ECF scheduler needs roughly 1 MiB of non-paged memory and is optional
+     * for a single-route profile: a failure disables it instead of failing the
+     * adapter, so a machine under pool pressure still tunnels on one route.
+     */
+    Transport->SchedFlows = (IWAN_NT_AGG_FLOW *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(IWAN_NT_AGG_FLOW) * (SIZE_T)IWAN_NT_SCHED_FLOWS,
+        IWAN_NT_TAG_SCHED);
+    Transport->SchedBuckets = (uint32_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(uint32_t) * (SIZE_T)IWAN_NT_SCHED_BUCKETS,
+        IWAN_NT_TAG_SCHED);
+    if (Transport->SchedFlows == NULL || Transport->SchedBuckets == NULL) {
+        /*
+         * The scheduler is not optional for an aggregation-capable driver: a
+         * profile may name several routes, and silently degrading every one of
+         * them to route 0 would be invisible from user mode. Fail Initialize
+         * instead, after undoing everything allocated so far.
+         */
+        IwanNtTransportFreeSched(Transport);
         ExFreePoolWithTag(Transport->Scratch, IWAN_NT_TAG_SCRATCH);
         Transport->Scratch = NULL;
         Transport->ScratchCapacity = 0;
-        (VOID)IwanNtWskDatagramFinalize(&Transport->Datagram);
+        for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+            (VOID)IwanNtWskDatagramFinalize(
+                &Transport->Slots[route].Datagram);
+        }
+        IwanNtWskUninitialize(&Transport->Wsk);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    IwanNtSchedInit(&Transport->Sched, Transport->SchedFlows,
+                    IWAN_NT_SCHED_FLOWS, Transport->SchedBuckets,
+                    IWAN_NT_SCHED_BUCKETS, IWAN_NT_AGG_HIGH_KB, 1u);
+    Transport->SchedReady = TRUE;
+    InterlockedExchange(&Transport->AggLiveRoutes, 0);
+    IwanNtIngressSetDataNote(&Transport->Ingress,
+                             IwanNtTransportAggNoteThunk, Transport);
+
+    status = IwanNtTxInitialize(
+        &Transport->Tx, IwanNtTransportSubmitSend, Transport);
+    if (!NT_SUCCESS(status)) {
+        IwanNtTransportFreeSched(Transport);
+        ExFreePoolWithTag(Transport->Scratch, IWAN_NT_TAG_SCRATCH);
+        Transport->Scratch = NULL;
+        Transport->ScratchCapacity = 0;
+        for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+            (VOID)IwanNtWskDatagramFinalize(
+                &Transport->Slots[route].Datagram);
+        }
         IwanNtWskUninitialize(&Transport->Wsk);
         return status;
     }
@@ -432,6 +708,7 @@ IwanNtTransportStart(
     BOOLEAN reinitialize;
     BOOLEAN providerWasCaptured;
     BOOLEAN releaseProvider;
+    uint32_t route;
 
     PAGED_CODE();
 
@@ -474,30 +751,26 @@ IwanNtTransportStart(
     Transport->State = IwanNtTransportRunning;
     KeReleaseSpinLock(&Transport->StateLock, oldIrql);
 
-    /*
-     * The datagram socket is the only provider consumer at this stage. If it
-     * cannot start, fall back to Stopped so the owner can retry, and drop the
-     * provider reference again; the send rundown stays open for the next Stop.
-     */
-    /*
-     * Attach the receive path first: the socket enables the event callback
-     * inside Start, so a sink installed afterwards could race the first
-     * datagram.
-     */
-    IwanNtWskDatagramAttachReceive(
-        &Transport->Datagram,
-        IwanNtTransportReceiveChunk,
-        IwanNtTransportReceiveFlush,
-        Transport);
-    Transport->IngressAttached = TRUE;
+    /* A restarted transport starts with empty ECF state. */
+    KeAcquireSpinLock(&Transport->AggLock, &oldIrql);
+    if (Transport->SchedReady) {
+        IwanNtSchedFlush(&Transport->Sched);
+        for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+            IwanNtSchedSetRoute(&Transport->Sched, route, 0u, 1u, 0);
+        }
+        InterlockedExchange(&Transport->AggLiveRoutes, 0);
+    }
+    KeReleaseSpinLock(&Transport->AggLock, oldIrql);
 
-    status = IwanNtWskDatagramStart(
-        &Transport->Datagram, &Transport->Wsk.ProviderNpi,
-        Transport->SocketFamily);
+    /*
+     * Route 0 is the historical transport: its socket starts at adapter start,
+     * and a failure there falls back to Stopped so the owner can retry. Routes
+     * above 0 were created by their SET_PEER; a failure leaves only that slot
+     * down, because making the adapter fail would take a working primary route
+     * away with it.
+     */
+    status = IwanNtTransportStartSlot(Transport, &Transport->Slots[0]);
     if (!NT_SUCCESS(status)) {
-        IwanNtWskDatagramAttachReceive(
-            &Transport->Datagram, NULL, NULL, NULL);
-        Transport->IngressAttached = FALSE;
         IwanNtWskReleaseProvider(&Transport->Wsk);
         KeAcquireSpinLock(&Transport->StateLock, &oldIrql);
         Transport->State = IwanNtTransportStopped;
@@ -505,16 +778,27 @@ IwanNtTransportStart(
         return status;
     }
 
+    for (route = 1; route < IWAN_NT_MAX_ROUTES; route++) {
+        if (Transport->Routes.Slots[route].PeerSet == 0 ||
+            Transport->Routes.Slots[route].SocketUp != 0 ||
+            !IwanNtRouteMayStart(&Transport->Routes, route)) {
+            continue;
+        }
+        (VOID)IwanNtTransportStartSlot(Transport, &Transport->Slots[route]);
+    }
+
     /*
-     * Stop cancels the peer timer so no tick can outlive the socket. That means
-     * a Pause/Restart pair (NDIS does this on its own, and any adapter
-     * reconfiguration can trigger it) leaves a live session without a clock:
-     * keepalives stop, the server expires the session after two minutes, and the
-     * client keeps feeding a tunnel that no longer exists. Re-arm here whenever
-     * a session is already installed.
+     * Stop cancels every peer timer so no tick can outlive its socket. A
+     * Pause/Restart pair (NDIS does this on its own, and any adapter
+     * reconfiguration can trigger it) therefore leaves live sessions without a
+     * clock; re-arm every handshake that is still running and has a socket.
      */
-    if (Transport->PeerReady) {
-        IwanNtTimerArm(&Transport->PeerTimer, IWAN_NT_PEER_TICK_MS);
+    for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+        if (Transport->Slots[route].PeerReady &&
+            Transport->Routes.Slots[route].SocketUp != 0) {
+            IwanNtTimerArm(&Transport->Slots[route].PeerTimer,
+                           IWAN_NT_PEER_TICK_MS);
+        }
     }
 
     return STATUS_SUCCESS;
@@ -528,6 +812,7 @@ IwanNtTransportStop(
 {
     KIRQL oldIrql;
     BOOLEAN waitForSends;
+    uint32_t route;
 
     PAGED_CODE();
 
@@ -536,8 +821,10 @@ IwanNtTransportStop(
     }
 
     waitForSends = FALSE;
-    /* No tick may start after the socket closes underneath it. */
-    (VOID)IwanNtTimerCancel(&Transport->PeerTimer);
+    /* No tick may start after its socket closes underneath it. */
+    for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+        (VOID)IwanNtTimerCancel(&Transport->Slots[route].PeerTimer);
+    }
 
     KeAcquireSpinLock(&Transport->StateLock, &oldIrql);
     if (Transport->State == IwanNtTransportRunning ||
@@ -556,23 +843,30 @@ IwanNtTransportStop(
     }
 
     /*
-     * Drain the send pool first. Closing the socket cancels pending IRPs, and a
-     * completion that lands after the pool is freed would be unrecoverable, so
-     * the pool must be empty before the socket goes away.
+     * Drain the shared send pool first. Closing a socket cancels pending IRPs,
+     * and a completion that lands after the pool is freed would be
+     * unrecoverable, so the pool must be empty before any socket goes away.
      */
     (VOID)IwanNtTxWaitIdle(&Transport->Tx, IWAN_NT_TX_DRAIN_MS);
 
     /*
-     * The socket must be fully closed before its provider reference is
-     * released: WskCloseSocket is the last call that may touch the socket.
+     * Stop every slot that still has a socket, in route order. A route that
+     * STOP_PEER already dismantled is skipped: its table flag is clear, so the
+     * socket is never closed twice.
      */
-    (VOID)IwanNtWskDatagramStop(&Transport->Datagram);
-
-    /* Stop has drained the callbacks, so the sink can be detached safely. */
-    if (Transport->IngressAttached) {
-        IwanNtWskDatagramAttachReceive(
-            &Transport->Datagram, NULL, NULL, NULL);
-        Transport->IngressAttached = FALSE;
+    for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+        if (Transport->Routes.Slots[route].SocketUp != 0) {
+            if (NT_SUCCESS(IwanNtTransportStopSlot(
+                    Transport, &Transport->Slots[route])) &&
+                Transport->Routes.Slots[route].Stopping != 0) {
+                /*
+                 * A STOP_PEER that timed out left the slot marked; the full
+                 * drain above is what it was waiting for, so finish the stop
+                 * and let the slot start again after a restart.
+                 */
+                IwanNtRouteEndStop(&Transport->Routes, route);
+            }
+        }
     }
 
     IwanNtWskReleaseProvider(&Transport->Wsk);
@@ -593,6 +887,7 @@ IwanNtTransportFinalize(
     KIRQL oldIrql;
     BOOLEAN waitForSends;
     NTSTATUS status;
+    uint32_t route;
 
     PAGED_CODE();
 
@@ -607,10 +902,12 @@ IwanNtTransportFinalize(
     }
 
     /*
-     * Stop the peer clock first: a tick that fires while the socket is being
+     * Stop every peer clock first: a tick that fires while a socket is being
      * finalized would submit into a pool whose transport is going away.
      */
-    (VOID)IwanNtTimerCancel(&Transport->PeerTimer);
+    for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+        (VOID)IwanNtTimerCancel(&Transport->Slots[route].PeerTimer);
+    }
 
     /* Finalizing rejects new sends; the rundown wait closes all prior refs. */
     Transport->State = IwanNtTransportFinalizing;
@@ -626,32 +923,38 @@ IwanNtTransportFinalize(
     }
 
     /*
-     * Finish the socket before deregistering WSK: after WskDeregister the
+     * Finish every socket before deregistering WSK: after WskDeregister the
      * provider NPI is gone and a stuck socket could never be closed again.
+     * Finalize is idempotent for a slot that already reached Finalized, so a
+     * retry after a failure picks up where this attempt stopped.
      */
     (VOID)IwanNtTxWaitIdle(&Transport->Tx, IWAN_NT_TX_DRAIN_MS);
 
-    status = IwanNtWskDatagramFinalize(&Transport->Datagram);
-    if (!NT_SUCCESS(status)) {
-        /* Keep the WSK registration alive; the owner may retry Finalize. */
-        KeAcquireSpinLock(&Transport->StateLock, &oldIrql);
-        Transport->State = IwanNtTransportFinalizing;
-        KeReleaseSpinLock(&Transport->StateLock, oldIrql);
-        return;
-    }
-
-    if (Transport->IngressAttached) {
+    for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+        status = IwanNtWskDatagramFinalize(&Transport->Slots[route].Datagram);
+        if (!NT_SUCCESS(status)) {
+            /* Keep the WSK registration alive; the owner may retry Finalize. */
+            KeAcquireSpinLock(&Transport->StateLock, &oldIrql);
+            Transport->State = IwanNtTransportFinalizing;
+            KeReleaseSpinLock(&Transport->StateLock, oldIrql);
+            return;
+        }
         IwanNtWskDatagramAttachReceive(
-            &Transport->Datagram, NULL, NULL, NULL);
-        Transport->IngressAttached = FALSE;
+            &Transport->Slots[route].Datagram, NULL, NULL, NULL);
+        IwanNtRouteSetSocket(&Transport->Routes, route, 0);
     }
 
     if (Transport->Scratch != NULL) {
         ExFreePoolWithTag(Transport->Scratch, IWAN_NT_TAG_SCRATCH);
         Transport->Scratch = NULL;
         Transport->ScratchCapacity = 0;
+        for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+            Transport->Slots[route].Scratch = NULL;
+            Transport->Slots[route].ScratchCapacity = 0;
+        }
     }
 
+    IwanNtTransportFreeSched(Transport);
     IwanNtTxFinalize(&Transport->Tx);
     IwanNtWskUninitialize(&Transport->Wsk);
 
@@ -688,7 +991,11 @@ IwanNtTransportSendControl(
         return STATUS_INVALID_DEVICE_STATE;
     }
 
-    status = IwanNtTxSendRaw(&Transport->Tx, Payload, Length);
+    /*
+     * The manual control path stays on route 0. The in-kernel handshake does
+     * not use it: each peer sends through the slot it belongs to.
+     */
+    status = IwanNtTxSendRaw(&Transport->Tx, 0u, Payload, Length);
 
     KeAcquireSpinLock(&Transport->StateLock, &oldIrql);
     if (NT_SUCCESS(status)) {
@@ -772,6 +1079,7 @@ IwanNtTransportGetStats(
 {
     IWAN_NT_INGRESS_COUNTERS ingress;
     KIRQL oldIrql;
+    ULONG slot;
 
     PAGED_CODE();
 
@@ -811,12 +1119,18 @@ IwanNtTransportGetStats(
 
     KeAcquireSpinLock(&Transport->StateLock, &oldIrql);
     /*
-     * These two are written by the socket callback without a lock; a snapshot may
-     * catch them mid-update, which is acceptable for advisory counters and is
-     * why they are documented as such rather than presented as exact.
+     * These socket counters are written by the callbacks without this lock; a
+     * snapshot may catch one mid-update, which is acceptable for advisory
+     * counters and is why they are documented as such rather than exact.
      */
-    Stats->RxOversize = (uint64_t)Transport->Datagram.OversizeDrops;
-    Stats->RxSinkErrors = (uint64_t)Transport->Datagram.SinkErrors;
+    Stats->RxOversize = 0;
+    Stats->RxSinkErrors = 0;
+    for (slot = 0; slot < IWAN_NT_MAX_ROUTES; slot++) {
+        Stats->RxOversize +=
+            (uint64_t)Transport->Slots[slot].Datagram.OversizeDrops;
+        Stats->RxSinkErrors +=
+            (uint64_t)Transport->Slots[slot].Datagram.SinkErrors;
+    }
     Stats->ControlRead = Transport->ControlRead;
     Stats->ControlSent = Transport->ControlSent;
     Stats->CostRx = Transport->CostRx;
@@ -827,28 +1141,60 @@ IwanNtTransportGetStats(
     KeReleaseSpinLock(&Transport->StateLock, oldIrql);
 
     /*
-     * SessionValid has its own lock: the receive path updates it from the
-     * WSK callback, so it must not be read under StateLock.
+     * SessionValid and the peer counters move under SessionLock: the receive
+     * path and every peer timer update them.
      */
     KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
-    Stats->SessionValid =
-        (uint32_t)(Transport->Ingress.SessionValid != 0 ? 1u : 0u);
-    /*
-     * The peer counters move on the same lock: the timer callback and the
-     * receive path both update them.
-     */
-    Stats->PeerOpens = Transport->Peer.Opens;
-    Stats->PeerEchoes = Transport->Peer.Echoes;
-    Stats->PeerEchoAnswers = Transport->Peer.EchoAnswers;
-    Stats->PeerRejects = Transport->Peer.Rejects;
-    Stats->PeerCloses = Transport->Peer.Closes;
-    Stats->PeerForeign = Transport->Peer.ForeignFrames;
-    Stats->PeerTimeouts = Transport->Peer.Timeouts;
-    Stats->PeerState = (uint32_t)(Transport->Peer.State == IwanNtPeerUp ? 1u : 0u);
-    Stats->PeerReady = (uint32_t)(Transport->PeerReady != 0 ? 1u : 0u);
-    Stats->PeerDelayCurrent = Transport->Peer.DelayCurrent;
-    Stats->PeerDelayMinimum = Transport->Peer.DelayMinimum;
-    Stats->PeerDelayMaximum = Transport->Peer.DelayMaximum;
+    {
+        uint32_t route;
+        uint32_t selected;
+        uint64_t opens = 0;
+        uint64_t echoes = 0;
+        uint64_t echoAnswers = 0;
+        uint64_t rejects = 0;
+        uint64_t closes = 0;
+        uint64_t foreign = 0;
+        uint64_t timeouts = 0;
+        BOOLEAN anyUp = FALSE;
+        BOOLEAN anyReady = FALSE;
+
+        selected = IwanNtRouteSelect(&Transport->Routes);
+        if (selected >= IWAN_NT_MAX_ROUTES) {
+            selected = 0;
+        }
+        for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+            const IWAN_NT_PEER *peer = &Transport->Slots[route].Peer;
+
+            opens += peer->Opens;
+            echoes += peer->Echoes;
+            echoAnswers += peer->EchoAnswers;
+            rejects += peer->Rejects;
+            closes += peer->Closes;
+            foreign += peer->ForeignFrames;
+            timeouts += peer->Timeouts;
+            if (peer->State == IwanNtPeerUp) {
+                anyUp = TRUE;
+            }
+            if (Transport->Slots[route].PeerReady) {
+                anyReady = TRUE;
+            }
+        }
+
+        Stats->SessionValid =
+            (uint32_t)(IwanNtRouteAnySession(&Transport->Routes) != 0 ? 1u : 0u);
+        Stats->PeerOpens = opens;
+        Stats->PeerEchoes = echoes;
+        Stats->PeerEchoAnswers = echoAnswers;
+        Stats->PeerRejects = rejects;
+        Stats->PeerCloses = closes;
+        Stats->PeerForeign = foreign;
+        Stats->PeerTimeouts = timeouts;
+        Stats->PeerState = (uint32_t)(anyUp != FALSE ? 1u : 0u);
+        Stats->PeerReady = (uint32_t)(anyReady != FALSE ? 1u : 0u);
+        Stats->PeerDelayCurrent = Transport->Slots[selected].Peer.DelayCurrent;
+        Stats->PeerDelayMinimum = Transport->Slots[selected].Peer.DelayMinimum;
+        Stats->PeerDelayMaximum = Transport->Slots[selected].Peer.DelayMaximum;
+    }
     /* PrefixCount and RxNotAllowed belong to the adapter, not the transport. */
     KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
 
@@ -915,34 +1261,44 @@ IwanNtTransportSetSession(
     _In_ const IWAN_NT_INGRESS_SESSION *Session
     )
 {
-    PAGED_CODE();
     KIRQL oldIrql;
 
-    if (Transport == NULL || Session == NULL) {
+    PAGED_CODE();
+
+    if (Transport == NULL || Session == NULL ||
+        Session->RouteIndex >= IWAN_NT_MAX_ROUTES) {
         return;
     }
 
     KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
     IwanNtIngressSetSession(&Transport->Ingress, Session);
+    IwanNtRouteSetSession(&Transport->Routes, Session->RouteIndex, 1);
     KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 IwanNtTransportClearSession(
-    _Inout_ PIWAN_NT_TRANSPORT Transport
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex
     )
 {
-    PAGED_CODE();
     KIRQL oldIrql;
 
-    if (Transport == NULL) {
+    PAGED_CODE();
+
+    if (Transport == NULL || RouteIndex >= IWAN_NT_MAX_ROUTES) {
         return;
     }
 
     KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
-    IwanNtIngressClearSession(&Transport->Ingress);
+    IwanNtIngressClearSessionAt(&Transport->Ingress, RouteIndex);
+    IwanNtRouteSetSession(&Transport->Routes, RouteIndex, 0);
     KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
+
+    /* A route without a session cannot carry a flow: drop the pins and the
+     * backlog estimate, exactly as a peer going down does. */
+    IwanNtTransportAggPurge(Transport, RouteIndex);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -1021,74 +1377,117 @@ _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 IwanNtTransportGetLocal(
     _In_ const IWAN_NT_TRANSPORT *Transport,
+    _In_ uint32_t RouteIndex,
     _Out_ PIWAN_NT_SOCKADDR Local
     )
 {
     PAGED_CODE();
 
-    if (Transport == NULL || Local == NULL) {
+    if (Transport == NULL || Local == NULL ||
+        RouteIndex >= IWAN_NT_MAX_ROUTES) {
         return FALSE;
     }
-    return IwanNtWskDatagramGetLocal(&Transport->Datagram, Local);
+    return IwanNtWskDatagramGetLocal(&Transport->Slots[RouteIndex].Datagram,
+                                     Local);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 IwanNtTransportSetPeer(
     _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex,
     _In_ const IWAN_NT_SOCKADDR *Remote
     )
 {
     KIRQL oldIrql;
     uint16_t family;
     BOOLEAN running;
+    BOOLEAN stopping;
     NTSTATUS status;
+    PIWAN_NT_TRANSPORT_SLOT slot;
 
     PAGED_CODE();
 
-    if (Transport == NULL || Remote == NULL) {
+    if (Transport == NULL || Remote == NULL ||
+        RouteIndex >= IWAN_NT_MAX_ROUTES) {
         return STATUS_INVALID_PARAMETER;
     }
     family = IwanNtAddrFamily(Remote);
     if (family == 0) {
         return STATUS_INVALID_PARAMETER;
     }
-
-    KeAcquireSpinLock(&Transport->StateLock, &oldIrql);
-    running = (Transport->State == IwanNtTransportRunning) ? TRUE : FALSE;
-    KeReleaseSpinLock(&Transport->StateLock, oldIrql);
+    slot = &Transport->Slots[RouteIndex];
 
     /*
-     * A socket cannot change family, so a peer in the other family needs a new
-     * one. Only the socket is recycled: the session, the receive sink and the
-     * scratch buffer belong to the transport and survive.
+     * The address is copied while no stop can invalidate the slot; the PeerSet
+     * flag is published afterwards, so a submit either sees the old endpoint or
+     * the complete new one, never a half-written address.
      */
-    Transport->SocketFamily = family;
+    KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
+    stopping = (BOOLEAN)(Transport->Routes.Slots[RouteIndex].Stopping != 0);
+    if (!stopping) {
+        slot->Remote = *Remote;
+        slot->SocketFamily = family;
+    }
+    KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
+    if (stopping) {
+        return STATUS_DEVICE_BUSY;
+    }
+    KeMemoryBarrier();
+    if (!IwanNtRouteSetPeer(&Transport->Routes, RouteIndex)) {
+        return STATUS_DEVICE_BUSY;
+    }
 
-    if (running != FALSE &&
-        IwanNtWskDatagramFamily(&Transport->Datagram) != family) {
+    KeAcquireSpinLock(&Transport->StateLock, &oldIrql);
+    running = (BOOLEAN)(Transport->State == IwanNtTransportRunning);
+    KeReleaseSpinLock(&Transport->StateLock, oldIrql);
 
-        (VOID)IwanNtTxWaitIdle(&Transport->Tx, IWAN_NT_TX_DRAIN_MS);
-        (VOID)IwanNtWskDatagramStop(&Transport->Datagram);
+    if (!running) {
+        /* The adapter start will create the socket with this family. */
+        return STATUS_SUCCESS;
+    }
 
-        status = IwanNtWskDatagramStart(
-            &Transport->Datagram, &Transport->Wsk.ProviderNpi, family);
-        if (!NT_SUCCESS(status)) {
+    if (Transport->Routes.Slots[RouteIndex].SocketUp != 0) {
+        /*
+         * A socket cannot change family, so a peer in the other family needs a
+         * new one. Only the socket is recycled: the session, the receive sink
+         * and the slot scratch buffer survive.
+         */
+        if (IwanNtWskDatagramFamily(&slot->Datagram) == family) {
+            return STATUS_SUCCESS;
+        }
+        (VOID)IwanNtTxWaitRouteIdle(
+            &Transport->Tx, RouteIndex, IWAN_NT_TX_DRAIN_MS);
+        (VOID)IwanNtTransportStopSlot(Transport, slot);
+    }
+
+    /*
+     * Routes above 0 are created lazily by their first SET_PEER; route 0 was
+     * already started by IwanNtTransportStart, so this normally only runs after
+     * a family change.
+     */
+    status = IwanNtTransportStartSlot(Transport, slot);
+    if (!NT_SUCCESS(status)) {
+        if (RouteIndex == 0) {
+            /*
+             * Exactly the old single-socket behaviour: a Running transport with
+             * no socket would report success and carry nothing, so route 0
+             * takes the whole transport down. Other routes keep it running.
+             */
             KeAcquireSpinLock(&Transport->StateLock, &oldIrql);
             Transport->State = IwanNtTransportStopped;
             KeReleaseSpinLock(&Transport->StateLock, oldIrql);
-            return status;
         }
+        return status;
     }
 
-    IwanNtTxSetRemote(&Transport->Tx, Remote);
     return STATUS_SUCCESS;
 }
 
 /*
- * The MTU the peer stated in its acknowledgement. Reported, not enforced: the
- * adapter already fixed its own MTU at init, so a smaller peer value can only
- * narrow what the send path accepts.
+ * The MTU the peer of the selected route stated in its acknowledgement.
+ * Reported, not enforced: the adapter already fixed its own MTU at init, so a
+ * smaller peer value can only narrow what the send path accepts.
  */
 uint16_t
 IwanNtTransportGetPeerMtu(
@@ -1096,33 +1495,47 @@ IwanNtTransportGetPeerMtu(
     )
 {
     KIRQL oldIrql;
+    uint32_t route;
     uint16_t mtu;
 
     if (Transport == NULL) {
         return 0;
     }
     KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
-    mtu = Transport->Peer.MtuFromPeer;
+    route = IwanNtRouteSelect(&Transport->Routes);
+    if (route >= IWAN_NT_MAX_ROUTES) {
+        mtu = 0;
+    } else {
+        mtu = Transport->Slots[route].Peer.MtuFromPeer;
+    }
     KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
     return mtu;
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void
-
 IwanNtTransportGetLease(
     _In_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex,
     _Out_ IWAN_NT_PEER_LEASE *Lease
     )
 {
     KIRQL oldIrql;
+    uint32_t route;
 
     if (Transport == NULL || Lease == NULL) {
         return;
     }
 
     KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
-    IwanNtPeerGetLease(&Transport->Peer, Lease);
+    route = RouteIndex;
+    if (route >= IWAN_NT_MAX_ROUTES) {
+        /* No slot named: report the selected route, the pre-slot behaviour. */
+        route = IwanNtRouteSelect(&Transport->Routes);
+    }
+    if (route < IWAN_NT_MAX_ROUTES) {
+        IwanNtPeerGetLease(&Transport->Slots[route].Peer, Lease);
+    }
     KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
 }
 
@@ -1130,19 +1543,24 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 IwanNtTransportStartPeer(
     _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex,
     _In_reads_z_(64) const char *User,
     _In_reads_z_(64) const char *Password,
     _In_opt_z_ const char *Salt,
-    _In_ uint16_t Mtu
+    _In_ uint16_t Mtu,
+    _In_ uint32_t AggregationId
     )
 {
     size_t length;
     KIRQL oldIrql;
     BOOLEAN running;
+    NTSTATUS status;
+    PIWAN_NT_TRANSPORT_SLOT slot;
 
     PAGED_CODE();
 
-    if (Transport == NULL || User == NULL || Password == NULL || Mtu == 0) {
+    if (Transport == NULL || User == NULL || Password == NULL || Mtu == 0 ||
+        RouteIndex >= IWAN_NT_MAX_ROUTES) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1153,40 +1571,62 @@ IwanNtTransportStartPeer(
         return STATUS_INVALID_DEVICE_STATE;
     }
 
+    if (!IwanNtRouteMayStart(&Transport->Routes, RouteIndex)) {
+        /*
+         * Route 0 always qualifies; an added route must have been named by
+         * SET_PEER and must not be in the middle of a stop.
+         */
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    slot = &Transport->Slots[RouteIndex];
+
+    if (Transport->Routes.Slots[RouteIndex].SocketUp == 0) {
+        status = IwanNtTransportStartSlot(Transport, slot);
+        if (!NT_SUCCESS(status)) {
+            /* The route reports the provider error; route 0 is untouched. */
+            return status;
+        }
+    }
+
     length = IwanNtStringLength(User);
-    if (length >= sizeof(Transport->Peer.User)) {
+    if (length >= sizeof(slot->Peer.User)) {
         return STATUS_INVALID_PARAMETER;
     }
     length = IwanNtStringLength(Password);
-    if (length >= sizeof(Transport->Peer.Password)) {
+    if (length >= sizeof(slot->Peer.Password)) {
         return STATUS_INVALID_PARAMETER;
     }
 
     /*
      * Install the credentials under the lock the receive path takes: a second
-     * START_PEER while the first is live would otherwise reinitialise the peer
-     * under a datagram that is feeding it.
+     * START_PEER on the same route while the first is live would otherwise
+     * reinitialise the peer under a datagram that is feeding it.
      */
     KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
-    if (Transport->PeerReady) {
+    if (slot->PeerReady) {
         KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
         return STATUS_DEVICE_BUSY;
     }
-    if (!IwanNtPeerInitialize(&Transport->Peer, User, Password, Mtu,
+    if (!IwanNtPeerInitialize(&slot->Peer, User, Password, Mtu,
                               IwanNtTransportNowMs())) {
         KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
         return STATUS_INVALID_PARAMETER;
     }
-    if (!IwanNtPeerSetSalt(&Transport->Peer, Salt)) {
-        IwanNtPeerReset(&Transport->Peer, IwanNtTransportNowMs());
+    if (!IwanNtPeerSetSalt(&slot->Peer, Salt)) {
+        IwanNtPeerReset(&slot->Peer, IwanNtTransportNowMs());
         KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
         return STATUS_INVALID_PARAMETER;
     }
-    Transport->PeerReady = TRUE;
+    if (!IwanNtPeerSetRoute(&slot->Peer, RouteIndex, AggregationId)) {
+        IwanNtPeerReset(&slot->Peer, IwanNtTransportNowMs());
+        KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
+        return STATUS_INVALID_PARAMETER;
+    }
+    slot->PeerReady = TRUE;
     KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
 
     /* From here the handshake runs on its own clock, not on arrivals. */
-    IwanNtTimerArm(&Transport->PeerTimer, IWAN_NT_PEER_TICK_MS);
+    IwanNtTimerArm(&slot->PeerTimer, IWAN_NT_PEER_TICK_MS);
 
     return STATUS_SUCCESS;
 }
@@ -1194,35 +1634,111 @@ IwanNtTransportStartPeer(
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 IwanNtTransportStopPeer(
-    _Inout_ PIWAN_NT_TRANSPORT Transport
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex
     )
 {
     KIRQL oldIrql;
+    int needsSocket;
+    PIWAN_NT_TRANSPORT_SLOT slot;
+    ULONG64 deadline;
 
     PAGED_CODE();
 
-    if (Transport == NULL) {
+    if (Transport == NULL || RouteIndex >= IWAN_NT_MAX_ROUTES) {
         return;
     }
+    slot = &Transport->Slots[RouteIndex];
 
     /*
      * Stop the clock before the state: a tick that runs after PeerReady is
      * cleared would be harmless, but waiting for it here keeps the shutdown
      * sequence single-threaded.
      */
-    (VOID)IwanNtTimerCancel(&Transport->PeerTimer);
+    (VOID)IwanNtTimerCancel(&slot->PeerTimer);
 
+    needsSocket = FALSE;
     KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
-    Transport->PeerReady = FALSE;
-    IwanNtPeerReset(&Transport->Peer, IwanNtTransportNowMs());
-    IwanNtTransportApplyPeerStateLocked(Transport);
+    slot->PeerReady = FALSE;
+    IwanNtPeerReset(&slot->Peer, IwanNtTransportNowMs());
+    if (RouteIndex > 0) {
+        /*
+         * Mark the slot before the session disappears: a send that already
+         * passed its session check is counted in TxActive and awaited below,
+         * and a send that has not passed yet is refused from now on.
+         */
+        (VOID)IwanNtRouteBeginStop(&Transport->Routes, RouteIndex,
+                                   &needsSocket);
+    }
+    IwanNtTransportApplyPeerStateLocked(Transport, slot);
     KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
+    IwanNtTransportDeliverSession(Transport);
+
+    if (RouteIndex == 0) {
+        /* Route 0 keeps its socket, exactly as the single-route transport did. */
+        return;
+    }
+
+    /*
+     * Wait for the sends that already hold the route. A close under an in-flight
+     * IRP cannot be recovered from, so a timeout leaves the socket running for
+     * the next device stop instead of forcing the close.
+     */
+    deadline = (ULONG64)KeQueryInterruptTime() +
+               ((ULONG64)IWAN_NT_TX_DRAIN_MS * 10000u);
+    while (InterlockedCompareExchange(&slot->TxActive, 0, 0) != 0) {
+        LARGE_INTEGER interval;
+
+        if ((ULONG64)KeQueryInterruptTime() >= deadline) {
+            break;
+        }
+        interval.QuadPart = -10000LL;
+        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    }
+    if (InterlockedCompareExchange(&slot->TxActive, 0, 0) != 0 ||
+        !IwanNtTxWaitRouteIdle(&Transport->Tx, RouteIndex,
+                               IWAN_NT_TX_DRAIN_MS)) {
+        /*
+         * The socket stays open because closing under an in-flight IRP is not
+         * recoverable. Clearing the stop lets a later START_PEER reuse the
+         * socket; the next device stop does a full pool drain and closes it.
+         */
+        IwanNtRouteCancelStop(&Transport->Routes, RouteIndex);
+        return;
+    }
+
+    if (needsSocket != FALSE) {
+        if (!NT_SUCCESS(IwanNtTransportStopSlot(Transport, slot))) {
+            /* Leave the slot marked; device stop retries the close. */
+            return;
+        }
+    }
+    IwanNtRouteEndStop(&Transport->Routes, RouteIndex);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+uint32_t
+IwanNtTransportSelectRoute(
+    _In_ PIWAN_NT_TRANSPORT Transport
+    )
+{
+    KIRQL oldIrql;
+    uint32_t route;
+
+    if (Transport == NULL) {
+        return IWAN_NT_ROUTE_NONE;
+    }
+    KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
+    route = IwanNtRouteSelect(&Transport->Routes);
+    KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
+    return route;
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS
 IwanNtTransportSendInnerBatch(
     _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex,
     _In_reads_(Count) const IWAN_NT_TX_ITEM *Items,
     _In_ ULONG Count,
     _Out_ PULONG Accepted
@@ -1230,18 +1746,26 @@ IwanNtTransportSendInnerBatch(
 {
     IWAN_NT_FRAME_HEADER header;
     uint8_t key[IWAN_NT_FRAME_KEY_LEN];
+    IWAN_NT_INGRESS_SESSION session;
+    PIWAN_NT_TRANSPORT_SLOT slot;
     unsigned family = 0;
     unsigned itemFamily;
     ULONG index;
     KIRQL oldIrql;
     BOOLEAN running;
-    BOOLEAN sessionValid;
+    BOOLEAN sessionValid = FALSE;
     BOOLEAN encrypted;
+    BOOLEAN stopping;
+    NTSTATUS status;
 
     if (Accepted != NULL) {
         *Accepted = 0;
     }
     if (Transport == NULL || Items == NULL || Count == 0 || Accepted == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (RouteIndex >= IWAN_NT_MAX_ROUTES) {
+        IwanNtTxAbandonItems(&Transport->Tx, Items, Count);
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1277,13 +1801,26 @@ IwanNtTransportSendInnerBatch(
         }
     }
 
+    slot = &Transport->Slots[RouteIndex];
     KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
-    sessionValid = (BOOLEAN)(Transport->Ingress.SessionValid != 0);
-    encrypted = (BOOLEAN)(Transport->Ingress.Session.Encrypted != 0);
-    header.Sid = Transport->Ingress.Session.Sid;
-    header.Token = Transport->Ingress.Session.Token;
+    stopping = (BOOLEAN)(Transport->Routes.Slots[RouteIndex].Stopping != 0);
+    RtlZeroMemory(&session, sizeof(session));
+    if (!stopping) {
+        sessionValid = (BOOLEAN)(IwanNtIngressGetSession(
+            &Transport->Ingress, RouteIndex, &session) != 0);
+        if (sessionValid) {
+            /*
+             * From here to the decrement below this batch is visible to a
+             * STOP_PEER, which waits for it before closing the socket.
+             */
+            InterlockedIncrement(&slot->TxActive);
+        }
+    }
+    encrypted = (BOOLEAN)(session.Encrypted != 0);
+    header.Sid = session.Sid;
+    header.Token = session.Token;
     header.Encrypt = (uint8_t)(encrypted ? 1u : 0u);
-    RtlCopyMemory(key, Transport->Ingress.Session.Key, sizeof(key));
+    RtlCopyMemory(key, session.Key, sizeof(key));
     KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
 
     if (!sessionValid) {
@@ -1302,27 +1839,36 @@ IwanNtTransportSendInnerBatch(
         header.Type = encrypted ? IWAN_NT_TYPE_DATA6_ENC : IWAN_NT_TYPE_DATA6;
     }
 
-    return IwanNtTxSendBatch(
-        &Transport->Tx, &header, encrypted ? key : NULL, Items, Count, Accepted);
+    status = IwanNtTxSendBatch(
+        &Transport->Tx, RouteIndex, &header, encrypted ? key : NULL,
+        Items, Count, Accepted);
+    InterlockedDecrement(&slot->TxActive);
+    return status;
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS
 IwanNtTransportSendInner(
     _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex,
     _In_reads_bytes_(InnerLength) const uint8_t *Inner,
     _In_ size_t InnerLength
     )
 {
     IWAN_NT_FRAME_HEADER header;
     uint8_t key[IWAN_NT_FRAME_KEY_LEN];
+    IWAN_NT_INGRESS_SESSION session;
+    PIWAN_NT_TRANSPORT_SLOT slot;
     unsigned family;
     KIRQL oldIrql;
     BOOLEAN running;
-    BOOLEAN sessionValid;
+    BOOLEAN sessionValid = FALSE;
     BOOLEAN encrypted;
+    BOOLEAN stopping;
+    NTSTATUS status;
 
-    if (Transport == NULL || Inner == NULL || InnerLength == 0) {
+    if (Transport == NULL || Inner == NULL || InnerLength == 0 ||
+        RouteIndex >= IWAN_NT_MAX_ROUTES) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1342,13 +1888,22 @@ IwanNtTransportSendInner(
      * The session belongs to the ingress object because both directions share
      * one definition of "ours"; reading it here needs no extra copy.
      */
+    slot = &Transport->Slots[RouteIndex];
     KeAcquireSpinLock(&Transport->SessionLock, &oldIrql);
-    sessionValid = (BOOLEAN)(Transport->Ingress.SessionValid != 0);
-    encrypted = (BOOLEAN)(Transport->Ingress.Session.Encrypted != 0);
-    header.Sid = Transport->Ingress.Session.Sid;
-    header.Token = Transport->Ingress.Session.Token;
+    stopping = (BOOLEAN)(Transport->Routes.Slots[RouteIndex].Stopping != 0);
+    RtlZeroMemory(&session, sizeof(session));
+    if (!stopping) {
+        sessionValid = (BOOLEAN)(IwanNtIngressGetSession(
+            &Transport->Ingress, RouteIndex, &session) != 0);
+        if (sessionValid) {
+            InterlockedIncrement(&slot->TxActive);
+        }
+    }
+    encrypted = (BOOLEAN)(session.Encrypted != 0);
+    header.Sid = session.Sid;
+    header.Token = session.Token;
     header.Encrypt = (uint8_t)(encrypted ? 1u : 0u);
-    RtlCopyMemory(key, Transport->Ingress.Session.Key, sizeof(key));
+    RtlCopyMemory(key, session.Key, sizeof(key));
     KeReleaseSpinLock(&Transport->SessionLock, oldIrql);
 
     if (!sessionValid) {
@@ -1361,6 +1916,230 @@ IwanNtTransportSendInner(
         header.Type = encrypted ? IWAN_NT_TYPE_DATA6_ENC : IWAN_NT_TYPE_DATA6;
     }
 
-    return IwanNtTxSend(
-        &Transport->Tx, &header, encrypted ? key : NULL, Inner, InnerLength);
+    status = IwanNtTxSend(
+        &Transport->Tx, RouteIndex, &header, encrypted ? key : NULL,
+        Inner, InnerLength);
+    InterlockedDecrement(&slot->TxActive);
+    return status;
+}
+
+/*
+ * Free the scheduler storage. Called by the failure paths of Initialize and by
+ * Finalize; idempotent.
+ */
+static VOID
+IwanNtTransportFreeSched(
+    _Inout_ PIWAN_NT_TRANSPORT Transport
+    )
+{
+    Transport->SchedReady = FALSE;
+    if (Transport->SchedFlows != NULL) {
+        ExFreePoolWithTag(Transport->SchedFlows, IWAN_NT_TAG_SCHED);
+        Transport->SchedFlows = NULL;
+    }
+    if (Transport->SchedBuckets != NULL) {
+        ExFreePoolWithTag(Transport->SchedBuckets, IWAN_NT_TAG_SCHED);
+        Transport->SchedBuckets = NULL;
+    }
+    InterlockedExchange(&Transport->AggLiveRoutes, 0);
+}
+
+/* Publish the live-route count the miniport reads. Caller holds AggLock. */
+static VOID
+IwanNtTransportAggRecountLocked(
+    _Inout_ PIWAN_NT_TRANSPORT Transport
+    )
+{
+    ULONG live = 0;
+    uint32_t route;
+
+    for (route = 0; route < IWAN_NT_MAX_ROUTES; route++) {
+        if (Transport->Sched.Route[route].Live != 0u) {
+            live++;
+        }
+    }
+    InterlockedExchange(&Transport->AggLiveRoutes, (LONG)live);
+}
+
+static VOID
+IwanNtTransportAggPurge(
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex
+    )
+{
+    KIRQL oldIrql;
+
+    if (Transport == NULL || RouteIndex >= IWAN_NT_MAX_ROUTES) {
+        return;
+    }
+    KeAcquireSpinLock(&Transport->AggLock, &oldIrql);
+    if (Transport->SchedReady) {
+        IwanNtSchedSetRoute(&Transport->Sched, RouteIndex, 0u, 1u, 0);
+        IwanNtSchedRouteDown(&Transport->Sched, RouteIndex);
+        IwanNtTransportAggRecountLocked(Transport);
+    }
+    KeReleaseSpinLock(&Transport->AggLock, oldIrql);
+}
+
+/*
+ * The RX observer the ingress calls before delivery: a server-to-client ACK is
+ * the only evidence the ECF rate estimate has, and it must be seen even for a
+ * packet the adapter is about to drop. Runs at IRQL <= DISPATCH under
+ * SessionLock (the receive path), so AggLock nests inside it.
+ */
+static VOID
+IwanNtTransportAggNoteThunk(
+    _In_opt_ void *Context,
+    _In_reads_bytes_(Length) const uint8_t *Inner,
+    _In_ size_t Length,
+    _In_ unsigned Family,
+    _In_ uint32_t RouteIndex
+    )
+{
+    PIWAN_NT_TRANSPORT transport = (PIWAN_NT_TRANSPORT)Context;
+    KIRQL oldIrql;
+
+    if (transport == NULL || Inner == NULL || Length < 20u ||
+        RouteIndex >= IWAN_NT_MAX_ROUTES) {
+        return;
+    }
+    /* Cheap IPv4 gate: only TCP feeds the estimator. IPv6 goes through the
+     * scheduler's own extension-header walk. */
+    if (Family == 4u && Inner[9] != 6u) {
+        return;
+    }
+    KeAcquireSpinLock(&transport->AggLock, &oldIrql);
+    if (transport->SchedReady) {
+        IwanNtSchedNoteAck(&transport->Sched, Inner, Length,
+                           IwanNtTransportNowMs(), (int)RouteIndex);
+    }
+    KeReleaseSpinLock(&transport->AggLock, oldIrql);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+uint32_t
+IwanNtTransportAggLiveRoutes(
+    _In_ PIWAN_NT_TRANSPORT Transport
+    )
+{
+    if (Transport == NULL) {
+        return 0;
+    }
+    return (uint32_t)InterlockedCompareExchange(&Transport->AggLiveRoutes, 0, 0);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+uint32_t
+IwanNtTransportAggPickRoute(
+    _In_ PIWAN_NT_TRANSPORT Transport,
+    _In_ const IWAN_NT_AGG_KEY *Key
+    )
+{
+    KIRQL oldIrql;
+    int route = -1;
+
+    if (Transport == NULL || Key == NULL) {
+        return IWAN_NT_ROUTE_NONE;
+    }
+    KeAcquireSpinLock(&Transport->AggLock, &oldIrql);
+    if (Transport->SchedReady) {
+        route = IwanNtSchedPick(&Transport->Sched, Key,
+                                IwanNtTransportNowMs());
+    }
+    KeReleaseSpinLock(&Transport->AggLock, oldIrql);
+    return route < 0 ? IWAN_NT_ROUTE_NONE : (uint32_t)route;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+uint32_t
+IwanNtTransportAggPickAny(
+    _In_ PIWAN_NT_TRANSPORT Transport
+    )
+{
+    KIRQL oldIrql;
+    int route = -1;
+
+    if (Transport == NULL) {
+        return IWAN_NT_ROUTE_NONE;
+    }
+    KeAcquireSpinLock(&Transport->AggLock, &oldIrql);
+    if (Transport->SchedReady) {
+        route = IwanNtSchedPickAny(&Transport->Sched);
+    }
+    KeReleaseSpinLock(&Transport->AggLock, oldIrql);
+    return route < 0 ? IWAN_NT_ROUTE_NONE : (uint32_t)route;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void
+IwanNtTransportAggNoteTx(
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex,
+    _In_ size_t Bytes
+    )
+{
+    KIRQL oldIrql;
+
+    if (Transport == NULL || Bytes == 0u || RouteIndex >= IWAN_NT_MAX_ROUTES) {
+        return;
+    }
+    KeAcquireSpinLock(&Transport->AggLock, &oldIrql);
+    if (Transport->SchedReady) {
+        IwanNtSchedNoteTx(&Transport->Sched, RouteIndex, Bytes);
+    }
+    KeReleaseSpinLock(&Transport->AggLock, oldIrql);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IwanNtTransportSetAggRoute(
+    _Inout_ PIWAN_NT_TRANSPORT Transport,
+    _In_ uint32_t RouteIndex,
+    _In_ uint32_t RttUs,
+    _In_ uint16_t Weight
+    )
+{
+    KIRQL oldIrql;
+    uint16_t effective;
+    uint32_t rtt;
+
+    PAGED_CODE();
+
+    if (Transport == NULL || RouteIndex >= IWAN_NT_MAX_ROUTES) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    effective = Weight != 0u ? Weight : 1u;
+    KeAcquireSpinLock(&Transport->AggLock, &oldIrql);
+    Transport->AggRttUs[RouteIndex] = RttUs;
+    Transport->AggWeight[RouteIndex] = effective;
+    if (Transport->SchedReady &&
+        Transport->Sched.Route[RouteIndex].Live != 0u) {
+        rtt = RttUs != 0u ? RttUs : Transport->AggEchoUs[RouteIndex];
+        IwanNtSchedSetRoute(&Transport->Sched, RouteIndex, rtt, effective, 1);
+    }
+    KeReleaseSpinLock(&Transport->AggLock, oldIrql);
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+IwanNtTransportGetAggStats(
+    _In_ PIWAN_NT_TRANSPORT Transport,
+    _Out_ PIWAN_NT_AGG_SNAPSHOT Snapshot
+    )
+{
+    KIRQL oldIrql;
+
+    if (Transport == NULL || Snapshot == NULL) {
+        return;
+    }
+    RtlZeroMemory(Snapshot, sizeof(*Snapshot));
+    KeAcquireSpinLock(&Transport->AggLock, &oldIrql);
+    if (Transport->SchedReady) {
+        IwanNtSchedSnapshot(&Transport->Sched, Snapshot);
+    } else {
+        Snapshot->Count = IWAN_NT_AGG_ROUTES;
+        Snapshot->Disabled = 1u;
+    }
+    KeReleaseSpinLock(&Transport->AggLock, oldIrql);
 }
