@@ -479,6 +479,7 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
   if (pcb->unsent != NULL) {
     u16_t space;
     u16_t unsent_optlen;
+    u8_t can_extend;
 
     /* @todo: this could be sped up by keeping last_unsent in the pcb */
     for (last_unsent = pcb->unsent; last_unsent->next != NULL;
@@ -487,7 +488,14 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
     /* Usable space at the end of the last unsent segment */
     unsent_optlen = LWIP_TCP_OPT_LENGTH_SEGMENT(last_unsent->flags, pcb);
     LWIP_ASSERT("mss_local is too small", mss_local >= last_unsent->len + unsent_optlen);
-    space = mss_local - (last_unsent->len + unsent_optlen);
+    /* Fast retransmit can move an older, short segment to the tail of
+     * unsent while later sequence numbers remain in unacked. If netif
+     * output was blocked, a subsequent tcp_write must not append new
+     * bytes to that non-contiguous segment. The queue can still accept
+     * new segments beginning at snd_lbb. */
+    can_extend = (lwip_ntohl(last_unsent->tcphdr->seqno) +
+                  TCP_TCPLEN(last_unsent) == pcb->snd_lbb);
+    space = can_extend ? mss_local - (last_unsent->len + unsent_optlen) : 0;
 
     /*
      * Phase 1: Copy data directly into an oversized pbuf.
@@ -502,7 +510,7 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
     LWIP_ASSERT("unsent_oversize mismatch (pcb vs. last_unsent)",
                 pcb->unsent_oversize == last_unsent->oversize_left);
 #endif /* TCP_OVERSIZE_DBGCHECK */
-    oversize = pcb->unsent_oversize;
+    oversize = can_extend ? pcb->unsent_oversize : 0;
     if (oversize > 0) {
       LWIP_ASSERT("inconsistent oversize vs. space", oversize <= space);
       seg = last_unsent;

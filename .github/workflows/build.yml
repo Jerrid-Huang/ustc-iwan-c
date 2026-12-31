@@ -224,6 +224,15 @@ jobs:
           IWAN_TEST_IPV6=1 IWAN_TEST_REORDER=1 ./bin/lwip_data_harness
           IWAN_TEST_IPV6=1 IWAN_TEST_DROP_ONCE=1 ./bin/lwip_data_harness
 
+      - name: Blocked fast retransmit and following writes (ASan+UBSan)
+        run: |
+          ./bin/lwip_data_harness --retransmit-gap
+          IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --retransmit-gap
+          ./bin/lwip_data_harness --retransmit-adjacent
+          IWAN_TEST_IPV6=1 ./bin/lwip_data_harness --retransmit-adjacent
+          IWAN_TEST_SEQ_WRAP=1 ./bin/lwip_data_harness --retransmit-gap
+          IWAN_TEST_IPV6=1 IWAN_TEST_SEQ_WRAP=1 ./bin/lwip_data_harness --retransmit-adjacent
+
       # Root-free IPv6 SOCKS end-to-end: iwan-server --no-tun (TCP echo
       # mirror) + iwan-client socks; an IPv6 CONNECT must get a 22-byte
       # ATYP=4 success reply and round-trip payload through the tunnel.
@@ -644,6 +653,27 @@ jobs:
           IWAN_TEST_IPV6: '1'
           IWAN_TEST_REORDER: '1'
         run: .\lwip_data_harness.exe --socket
+      - name: Blocked fast retransmit (IPv4)
+        run: .\lwip_data_harness.exe --retransmit-gap
+      - name: Blocked fast retransmit (IPv6)
+        env:
+          IWAN_TEST_IPV6: '1'
+        run: .\lwip_data_harness.exe --retransmit-gap
+      - name: Contiguous retransmit tail (IPv4)
+        run: .\lwip_data_harness.exe --retransmit-adjacent
+      - name: Contiguous retransmit tail (IPv6)
+        env:
+          IWAN_TEST_IPV6: '1'
+        run: .\lwip_data_harness.exe --retransmit-adjacent
+      - name: Blocked retransmit across sequence wrap (IPv4)
+        env:
+          IWAN_TEST_SEQ_WRAP: '1'
+        run: .\lwip_data_harness.exe --retransmit-gap
+      - name: Contiguous tail across sequence wrap (IPv6)
+        env:
+          IWAN_TEST_IPV6: '1'
+          IWAN_TEST_SEQ_WRAP: '1'
+        run: .\lwip_data_harness.exe --retransmit-adjacent
       - name: PCB lifetime (IPv4)
         run: .\lwip_data_harness.exe --lifetime
       - name: PCB lifetime (IPv6)
