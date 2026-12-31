@@ -175,7 +175,7 @@ string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt)
 if(UNIX AND NOT APPLE)
   # Linux-only: -D_GNU_SOURCE and FORTIFY_SOURCE are glibc/musl-isms;
   # FORTIFY_SOURCE needs optimization (silently dropped at -O0, but gcc
-  # warns). macOS (clang) gets only the stack protector below.
+  # warns). macOS uses its platform-specific flags below.
   add_compile_definitions(_GNU_SOURCE)
   add_compile_options(-fstack-protector-strong)
   if(_bt STREQUAL "RELEASE")
@@ -189,7 +189,12 @@ elseif(APPLE)
   # SYSPROTO_CONTROL/AF_SYS_CONTROL are kernel-private in the public
   # SDK and are defined locally in tun_mac.c.)
   add_compile_definitions(_DARWIN_C_SOURCE)
-  add_compile_options(-fstack-protector-strong)
+  # Apple Clang may default to -fcommon, unlike modern GCC/LLVM Clang.
+  # Large tentative globals (e.g. lwIP's multi-MiB memp pools) then let
+  # ld infer a 32 KiB common-section alignment that exceeds the arm64
+  # segment's 16 KiB alignment. Emit ordinary zero-initialized definitions
+  # instead, keeping diagnostics and the C types' alignment intact.
+  add_compile_options(-fstack-protector-strong -fno-common)
 elseif(WIN32)
   # MinGW-w64 (and MSYS2). -D_GNU_SOURCE and -fPIE are ELF-isms and
   # mingw's FORTIFY_SOURCE support is unreliable, so drop all three;
