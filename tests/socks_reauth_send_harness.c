@@ -8,7 +8,10 @@
 
 #include "common.h"
 
-enum scenario { RENEW, OLD_RECOVERS, STOP_BACKOFF, TRANSIENT, LEGACY };
+enum scenario {
+    RENEW, OLD_RECOVERS, STOP_BACKOFF, TRANSIENT, LEGACY,
+    STOP_FIRST_SEND, STOP_RETRY_SEND, STOP_AFTER_SEND, STOP_IN_REAUTH
+};
 struct test_case {
     enum scenario mode;
     struct sockaddr_in listener;
@@ -22,6 +25,16 @@ struct test_case {
 static struct test_case *running;
 static void stop_test(void);
 
+static void maybe_stop_during_send(struct test_case *t)
+{
+    if ((t->mode == STOP_FIRST_SEND && atomic_load(&t->attempts) == 0) ||
+        (t->mode == STOP_RETRY_SEND && atomic_load(&t->attempts) != 0)) {
+        /* Teardown may send again; measure from the first stop. */
+        if (!t->stopped_at) t->stopped_at = now_ms();
+        stop_test();
+    }
+}
+
 static int inject_sendmmsg(int fd, struct mmsghdr *msgs, unsigned vlen, int flags)
 {
     struct test_case *t = running;
@@ -33,6 +46,7 @@ static int inject_sendmmsg(int fd, struct mmsghdr *msgs, unsigned vlen, int flag
             }
         } else if (t->mode != OLD_RECOVERS || atomic_load(&t->attempts) == 0) {
             ++t->hard_sends;
+            maybe_stop_during_send(t);
             errno = EIO;
             return -1;
         }
@@ -57,6 +71,7 @@ static ssize_t observe_sendmsg(int fd, const struct msghdr *msg, int flags)
     if (t && fd == t->oldfd && t->mode != TRANSIENT &&
         (t->mode != OLD_RECOVERS || atomic_load(&t->attempts) == 0)) {
         ++t->hard_sends;
+        maybe_stop_during_send(t);
         errno = EIO;
         return -1;
     }
@@ -73,13 +88,32 @@ static ssize_t observe_sendmsg(int fd, const struct msghdr *msg, int flags)
     return n;
 }
 
+static int observe_poll(struct pollfd *fds, nfds_t nfds, int timeout);
+
 #define port_sendmmsg inject_sendmmsg
 #define port_sendmsg observe_sendmsg
+#define port_poll observe_poll
 #include "../src/common/socks.c"
+#undef port_poll
 #undef port_sendmsg
 #undef port_sendmmsg
 
 static void stop_test(void) { on_sig(0); }
+
+/* Stop after the hard send has already marked session_lost, but before
+ * the next event-loop turn can consume it. This is independent of OS
+ * scheduling and makes the exit-status race reproducible. */
+static int observe_poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+    struct test_case *t = running;
+    if (t && t->mode == STOP_AFTER_SEND && atomic_load(&t->attempts) != 0 &&
+        g_socks_cfg && g_socks_cfg->session_lost) {
+        if (!t->stopped_at) t->stopped_at = now_ms();
+        stop_test();
+        return 0;
+    }
+    return port_poll(fds, nfds, timeout);
+}
 
 static int reauth(void *opaque, SocksConfig *cfg, int *outfd)
 {
@@ -96,6 +130,10 @@ static int reauth(void *opaque, SocksConfig *cfg, int *outfd)
         cfg->token = 222;
         *outfd = t->replacement;
         return 0;
+    }
+    if (t->mode == STOP_IN_REAUTH && n == 0) {
+        t->stopped_at = now_ms();
+        stop_test();
     }
     if (n >= 1) stop_test();   /* bound any unexpectedly repeated attempts */
     return -1;
@@ -253,7 +291,7 @@ static bool run_case(enum scenario mode)
         break;
     case STOP_BACKOFF:
         ok = ok && result == 0 && attempts == 1 && t.stopped_at > 0 &&
-             stop_ms < 1500 && cfg.reauth_at > ended;
+             stop_ms < 1500 && cfg.reauth_at > ended && !cfg.session_lost;
         break;
     case TRANSIENT:
         ok = ok && result == 0 && attempts == 0 && t.transient_sends >= 2 &&
@@ -261,6 +299,18 @@ static bool run_case(enum scenario mode)
         break;
     case LEGACY:
         ok = ok && result == 1 && attempts == 0 && t.hard_sends > 0;
+        break;
+    case STOP_FIRST_SEND:
+        ok = ok && result == 0 && attempts == 0 && t.hard_sends > 0 &&
+             t.stopped_at > 0 && stop_ms < 1500 && cfg.reauth_at == 0 &&
+             !cfg.session_lost;
+        break;
+    case STOP_RETRY_SEND:
+    case STOP_AFTER_SEND:
+    case STOP_IN_REAUTH:
+        ok = ok && result == 0 && attempts == 1 && t.hard_sends > 0 &&
+             t.stopped_at > 0 && stop_ms < 1500 && cfg.reauth_at > ended &&
+             !cfg.session_lost;
         break;
     }
     printf("%s: scenario=%d attempts=%u gap_ms=%llu hard_sends=%u old_sends=%u "
@@ -279,7 +329,7 @@ int main(void)
 {
     port_socket_init();
     unsigned failures = 0;
-    for (int i = RENEW; i <= LEGACY; i++)
+    for (int i = RENEW; i <= STOP_IN_REAUTH; i++)
         if (!run_case((enum scenario)i)) ++failures;
     return failures ? 1 : 0;
 }

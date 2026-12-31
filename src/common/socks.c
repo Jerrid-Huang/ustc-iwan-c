@@ -50,12 +50,13 @@ Netstack g_ns;
  * Bounds-checked, idempotent: safe to call on any f->ns_idx value before
  * detaching a flow from the rebuilt stack. */
 
-/* shared stop flag (util.h): written from the signal handler with a
- * relaxed atomic store (lock-free on every supported target) */
+/* Publish user intent before the generic stop flag (lock-free atomics
+ * on supported targets). An event-loop acquire load observing g_stop
+ * must not mistake a console/control-thread user stop for tunnel loss. */
 void on_sig(int sig) {
     (void)sig;
-    atomic_store_explicit(&g_stop, true, memory_order_relaxed);
     atomic_store_explicit(&g_user_stop, true, memory_order_relaxed);
+    atomic_store_explicit(&g_stop, true, memory_order_release);
 }
 
 _Atomic int g_dns_evfd = -1;   /* DNS workers read/wake; main writes (R20: atomic) */
@@ -1785,6 +1786,8 @@ int run_socks(int sockfd, SocksConfig *cfg) {
         if (!cfg->session_lost)
             sock_drain_tx(sockfd, cfg);
         if (cfg->session_lost) {
+            if (g_stop || g_user_stop)
+                break;   /* a stop landed while draining the old socket */
             /* Share the re-auth deadline with all other loss triggers:
              * a persistent send error used to invoke a failed callback
              * on every round despite its scheduled 10-second backoff. */
@@ -1914,6 +1917,8 @@ int run_socks(int sockfd, SocksConfig *cfg) {
                          * make ns_tick return 0 and burn a core */
         if (d > POLL_CEIL_MS)
             d = POLL_CEIL_MS;   /* safety ceiling, not a polling tick */
+        if (g_stop || g_user_stop)
+            break;   /* do not park after a stop during this round's I/O */
         wait_events(listener, sockfd, g_dns_evfd, (int)d);
         if (g_dns_evfd >= 0)
             (void)port_evfd_drain(g_dns_evfd);   /* nonblocking: consume
@@ -1988,5 +1993,11 @@ int run_socks(int sockfd, SocksConfig *cfg) {
         fprintf(stderr, "[pump-prof] socks send-ctr eagain=%llu\n",
                 (unsigned long long)atomic_load(&g_prof_send_eagain));
     log_info("SOCKS5 stopped");
+    /* A hard error can set session_lost during the final I/O round,
+     * after the stop handler ran or just before it. The caller must
+     * never reconnect after an explicit user stop. Only an internal
+     * loss with no user stop retains the legacy return value 1. */
+    if (g_user_stop)
+        cfg->session_lost = false;
     return cfg->session_lost ? 1 : 0;
 }
