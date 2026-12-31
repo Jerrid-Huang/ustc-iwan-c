@@ -22,6 +22,19 @@ License: BSD-3-Clause (see `COPYING`)
 - `src/core/ipv6/`, `src/netif/` (ppp/ethernet/slip/zepif), `src/apps/`,
   `test/`, `doc/`, `contrib/` — all disabled by `lwipopts.h` or unused.
 
+## Local patch
+
+- `src/core/tcp_out.c`: only extend an unsent segment in `tcp_write`
+  when its sequence end equals the next byte to enqueue (`snd_lbb`).
+  Fast retransmit can leave an older short segment on the unsent queue
+  when netif output returns `ERR_MEM`, while later data stays unacked.
+  Without the adjacency check, a fresh write can be placed at the wrong
+  sequence offset. The regular contiguous coalescing path is unchanged.
+  The `lwip_data_harness --retransmit-gap` and
+  `--retransmit-adjacent` pure-memory tests cover IPv4, IPv6 and
+  sequence-number wraparound (with `IWAN_TEST_SEQ_WRAP=1`).
+  Reapply this fix or verify its upstream equivalent on a vendor update.
+
 ## Updating
 
 ```sh

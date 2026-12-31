@@ -24,6 +24,8 @@
 #include "socks_internal.h"
 #include "util.h"
 #include "lwip/tcp.h"
+#include "lwip/netif.h"
+#include "lwip/priv/tcp_priv.h"
 
 #define CLIENT_IP   0xC6120002u   /* 198.18.0.2 */
 #define SERVER_IP   0xC6120001u   /* 198.18.0.1 */
@@ -564,13 +566,125 @@ static int check_lifetime(void)
     return 0;
 }
 
+/* Hold the fast-retransmitted frame at the netif, exactly as a full
+ * bridge queue can do. The next application write must not append fresh
+ * bytes to this older segment while newer unacknowledged data exists. */
+static err_t refuse4(struct netif *n, struct pbuf *p, const ip4_addr_t *a)
+{
+    (void)n; (void)p; (void)a;
+    return ERR_MEM;
+}
+static err_t refuse6(struct netif *n, struct pbuf *p, const ip6_addr_t *a)
+{
+    (void)n; (void)p; (void)a;
+    return ERR_MEM;
+}
+
+static int check_retransmit_gap(const uint8_t *pattern, bool adjacent)
+{
+    const TxItem *it;
+    while ((it = ns_tx_peek(&g_ns)) != NULL) {
+        peer_feed(ns_tx_item_buf(it) + 8, ns_tx_item_len(it) - 8);
+        ns_tx_pop(&g_ns);
+    }
+    TcpConn *c = ns_conn(&g_ns, g_conn);
+    if (!c || !c->pcb || c->state != NS_ESTABLISHED)
+        goto fail;
+    struct tcp_pcb *pcb = c->pcb;
+    if (getenv("IWAN_TEST_SEQ_WRAP") != NULL) {
+        /* Pure-memory boundary case: no data is queued after handshake.
+         * Place this fixture's initial send sequence just before wrap. */
+        uint32_t near_wrap = UINT32_MAX - 8u;
+        pcb->snd_lbb = pcb->snd_nxt = pcb->lastack = pcb->snd_wl2 = near_wrap;
+        pcb->rtseq = near_wrap;
+        g_client_seq = near_wrap;
+    }
+    uint32_t base = pcb->snd_lbb;
+    /* Establish the scaled window before producing duplicate ACKs. */
+    peer_reply(g_server_seq, base, 0x10, NULL, 0, 0, 0);
+    const size_t lens[] = {17, 100, 101, 102};
+    size_t sent = 0;
+    size_t count = adjacent ? 1u : sizeof lens / sizeof lens[0];
+    for (size_t i = 0; i < count; i++) {
+        if (ns_send(&g_ns, g_conn, pattern + sent, lens[i]) != lens[i])
+            goto fail;
+        sent += lens[i];
+        /* No ACKs: all four segments remain unacknowledged. */
+        while (ns_tx_peek(&g_ns)) ns_tx_pop(&g_ns);
+    }
+    if (pcb->unsent || !pcb->unacked ||
+        (adjacent ? pcb->unacked->next != NULL : pcb->unacked->next == NULL) ||
+        pcb->unacked->len != lens[0] ||
+        pcb->snd_lbb != base + (uint32_t)sent)
+        goto fail;
+    /* Real duplicate ACK processing calls tcp_rexmit_fast -> tcp_output.
+     * The first segment is short, and later data is still unacked. */
+    netif_output_fn saved4 = g_ns.netif->output;
+    netif_output_ip6_fn saved6 = g_ns.netif->output_ip6;
+    g_ns.netif->output = refuse4;
+    g_ns.netif->output_ip6 = refuse6;
+    for (unsigned i = 0; i < 3; i++)
+        peer_reply(g_server_seq, base, 0x10, NULL, 0, 0, 0);
+    g_ns.netif->output = saved4;
+    g_ns.netif->output_ip6 = saved6;
+    if (!pcb->unsent || pcb->unsent->next ||
+        (adjacent ? pcb->unacked != NULL : pcb->unacked == NULL) ||
+        lwip_ntohl(pcb->unsent->tcphdr->seqno) != base ||
+        pcb->unsent->len != lens[0] || !(pcb->flags & TF_NAGLEMEMERR)) {
+        fprintf(stderr, "FAIL: did not reproduce fast retransmit blocked by netif (dupacks=%u)\n",
+                (unsigned)pcb->dupacks);
+        return 1;
+    }
+    const size_t extra = 23;
+    if (ns_send(&g_ns, g_conn, pattern + sent, extra) != extra)
+        goto fail;
+    bool retransmitted = false, fresh = false, coalesced = false;
+    while ((it = ns_tx_peek(&g_ns)) != NULL) {
+        const uint8_t *ip = ns_tx_item_buf(it) + 8;
+        size_t n = ns_tx_item_len(it) - 8;
+        size_t ihl = (ip[0] >> 4) == 6 ? 40u : (size_t)(ip[0] & 15u) * 4u;
+        if (n >= ihl + 20 &&
+            ((ip[0] >> 4) == 6 ? ip[6] : ip[9]) == 6) {
+            const uint8_t *tcp = ip + ihl;
+            size_t hdr = (size_t)(tcp[12] >> 4) * 4;
+            uint32_t seq = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) |
+                           ((uint32_t)tcp[6] << 8) | tcp[7];
+            if (n > ihl + hdr) {
+                size_t off = (uint32_t)(seq - base), len = n - ihl - hdr;
+                if (off > sent + extra || len > sent + extra - off ||
+                    memcmp(tcp + hdr, pattern + off, len) != 0) {
+                    fprintf(stderr, "FAIL: retransmit payload at offset %zu length %zu is not its original stream bytes\n",
+                            off, len);
+                    return 1;
+                }
+                if (off == 0 && len >= lens[0]) retransmitted = true;
+                if (off <= sent && off + len >= sent + extra) fresh = true;
+                if (off == 0 && len == lens[0] + extra) coalesced = true;
+            }
+        }
+        ns_tx_pop(&g_ns);
+    }
+    if (!retransmitted || !fresh || coalesced != adjacent)
+        goto fail;
+    ns_abort(&g_ns, g_conn);
+    puts(adjacent ? "PASS: contiguous retransmit tail still coalesces new bytes"
+                  : "PASS: blocked fast retransmit preserves sequence offsets for later writes");
+    return 0;
+fail:
+    fprintf(stderr, "FAIL: retransmit-gap fixture setup/output unexpectedly incomplete\n");
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     bool socket_case = argc == 2 && strcmp(argv[1], "--socket") == 0;
     bool lifetime = argc == 2 && strcmp(argv[1], "--lifetime") == 0;
     bool connect_reply = argc == 2 && strcmp(argv[1], "--connect-reply") == 0;
-    if (argc != 1 && !socket_case && !lifetime && !connect_reply) {
-        fprintf(stderr, "usage: %s [--socket|--lifetime|--connect-reply]\n", argv[0]);
+    bool retransmit_gap = argc == 2 && strcmp(argv[1], "--retransmit-gap") == 0;
+    bool retransmit_adjacent = argc == 2 && strcmp(argv[1], "--retransmit-adjacent") == 0;
+    if (argc != 1 && !socket_case && !lifetime && !connect_reply &&
+        !retransmit_gap && !retransmit_adjacent) {
+        fprintf(stderr, "usage: %s [--socket|--lifetime|--connect-reply|--retransmit-gap|--retransmit-adjacent]\n", argv[0]);
         return 2;
     }
     g_reorder = getenv("IWAN_TEST_REORDER") != NULL;
@@ -600,7 +714,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (lifetime || connect_reply) {
+    if (lifetime || connect_reply || retransmit_gap || retransmit_adjacent) {
         g_total = PATTERN_LEN;
         g_bench = 0;
     }
@@ -644,6 +758,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (retransmit_gap || retransmit_adjacent) {
+        int rc = check_retransmit_gap(pattern, retransmit_adjacent);
+        free(pattern);
+        return rc;
+    }
     if (connect_reply) {
         int rc = check_connect_reply();
         free(pattern);
